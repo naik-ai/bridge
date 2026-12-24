@@ -82,3 +82,6 @@ dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--b
 .review article.pair { grid-template-columns: 1fr auto; align-items: center; } .filters select, .filters input { height: 32px; border: 1px solid var(--line); border-radius: 4px; padding: 0 8px; background: var(--bg); color: var(--text); } .filters input { flex: 1; min-width: 160px; }
 .files th:first-child { width: 58%; } .files th.n { width: 90px; } .files .n { padding-right: 0; font-variant-numeric: tabular-nums; }
 summary { cursor: pointer; }
+.card { min-height: 100dvh; display: grid; place-items: center; padding: 16px; } .card form { width: min(360px, 100%); display: grid; gap: 10px; } .card input { height: 36px; } .card .btn { justify-content: center; height: 36px; margin-top: 6px; }
+.files th:last-child:not(.n) { width: 40px; } .mini select { max-width: 100%; } .people th:last-child { width: 80px; } .shell > .review { flex: 1; height: auto; min-height: 0; } details > :not(summary) { margin-top: 10px; } .evidence code { overflow-wrap: anywhere; }
+@media (max-width: 720px) { .who { display: none; } }

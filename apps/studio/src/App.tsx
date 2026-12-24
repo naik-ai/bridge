@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Database, Files, FolderPlus, HelpCircle, MessageSquare, Play, Upload, TableProperties, Workflow, SquareTerminal } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { type Graph, type Review, type State, get, num, plural, post, upload, waiting } from './api';
+import { useContext, useEffect, useRef, useState } from 'react';
+import { Access, atLeast, type Graph, type Review, type State, get, num, plural, post, upload, waiting } from './api';
+import { Leave } from './Accounts';
 import { Chat } from './Chat';
 import { DataView } from './DataView';
 import { OutputsView } from './OutputsView';
@@ -21,7 +22,9 @@ const VIEWS = [
   { id: 'query', label: 'Query', icon: SquareTerminal },
 ] as const;
 
-export function App() {
+export function App({ title, onLeave }: { title?: string; onLeave?: () => void }) {
+  const may = useContext(Access);
+  const edits = atLeast(may.role, 'editor');
   const qc = useQueryClient();
   const [view, setView] = useState<View>('pipeline');
   const [table, setTable] = useState<string>();
@@ -72,7 +75,7 @@ export function App() {
   return (
     <div className="shell">
       <header className="top">
-        <strong className="brand">Peter</strong>
+        {onLeave ? <Leave title={title!} onLeave={onLeave} /> : <strong className="brand">Peter</strong>}
         <nav aria-label="Views">
           {VIEWS.map(({ id, label, icon: Icon }) => (
             <button key={id} className="tab" aria-label={label} title={label} aria-current={view === id ? 'page' : undefined} onClick={() => setView(id)}>
@@ -86,10 +89,10 @@ export function App() {
           {s?.job.running ? <><span className="spin" aria-hidden />{s.job.step}</>
             : s?.summary ? `${num(s.summary.rows.loaded)} records from ${plural(s.summary.files.parsed ?? 0, 'file')}` : ''}
         </span>
-        <button className="btn" aria-label="Add data" onClick={() => setAdding(true)}><FolderPlus size={16} aria-hidden /><span>Add data</span></button>
-        <button aria-label={s?.stale ? 'Apply changes' : 'Rebuild'} className={`btn ${s?.stale ? 'primary' : ''}`} disabled={!s || s.job.running} onClick={() => void build()}>
+        {edits && <button className="btn" aria-label="Add data" onClick={() => setAdding(true)}><FolderPlus size={16} aria-hidden /><span>Add data</span></button>}
+        {edits && <button aria-label={s?.stale ? 'Apply changes' : 'Rebuild'} className={`btn ${s?.stale ? 'primary' : ''}`} disabled={!s || s.job.running} onClick={() => void build()}>
           <Play size={16} aria-hidden /><span>{s?.stale ? 'Apply changes' : 'Rebuild'}</span>
-        </button>
+        </button>}
         <button className="btn icon" aria-pressed={chat} aria-label="Assistant" title="Assistant" onClick={() => setChat(!chat)}>
           <MessageSquare size={16} aria-hidden />
         </button>
@@ -102,13 +105,13 @@ export function App() {
       )}
       <div className="body">
         <main>
-          {view === 'sources' ? <SourcesView files={graph.data?.files ?? []} busy={Boolean(s?.job.running)} onAdd={() => setAdding(true)} onChanged={build} />
+          {view === 'sources' ? <SourcesView files={graph.data?.files ?? []} busy={Boolean(s?.job.running)} onAdd={() => setAdding(true)} onChanged={build} keep={s?.keep_builds} />
           : !built ? (
             state.isLoading ? <p className="empty">Loading…</p> : (
               <div className="empty">
                 <h1>Add a folder of files</h1>
-                <p>Files, folders, zips or web pages: CSV, Excel, JSON, XML, HTML, Word and PDF tables, and more. Originals are kept, and nothing leaves this machine unless you use the assistant.</p>
-                <button className="btn primary" onClick={() => setAdding(true)} disabled={s?.job.running}>Add data</button>
+                <p>Files, folders, zips or web pages: CSV, Excel, JSON, XML, HTML, Word and PDF tables, and more. Originals are kept, and nothing leaves {may.shared ? 'this server' : 'this machine'} unless you use the assistant.</p>
+                {edits && <button className="btn primary" onClick={() => setAdding(true)} disabled={s?.job.running}>Add data</button>}
               </div>)
           ) : graph.error ? <p className="empty">{graph.error.message}</p> : !graph.data ? <p className="empty">Loading…</p>
             : view === 'pipeline' ? <Pipeline graph={graph.data} reviews={reviews.data ?? []} onAsk={(q) => { setChat(true); setAsk({ text: q }); }} onOpen={(t) => { setTable(t); setView('data'); }} />
@@ -121,8 +124,7 @@ export function App() {
       </div>
       {palette && <Palette onClose={() => setPalette(false)} items={[
         ...VIEWS.map((v) => ({ label: `Go to ${v.label}`, run: () => setView(v.id) })),
-        { label: 'Add data', run: () => setAdding(true) },
-        { label: s?.stale ? 'Apply changes' : 'Rebuild', run: () => void build() },
+        ...(edits ? [{ label: 'Add data', run: () => setAdding(true) }, { label: s?.stale ? 'Apply changes' : 'Rebuild', run: () => void build() }] : []),
         { label: chat ? 'Hide assistant' : 'Show assistant', run: () => setChat(!chat) },
         ...(graph.data?.tables ?? []).map((t) => ({ label: `Open ${t.name}`, hint: `${num(t.rows)} rows`, run: () => { setTable(t.name); setView('data'); } })),
       ]} />}
@@ -136,6 +138,7 @@ const addWeb = (url: string, pages: number) => post<Record<string, number>>('/ap
 function AddDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (w: Promise<Record<string, number>>) => Promise<string | undefined> }) {
   const ref = useRef<HTMLDialogElement>(null);
   const folder = useRef<HTMLInputElement>(null);
+  const { shared } = useContext(Access);
   const [path, setPath] = useState('');
   const [url, setUrl] = useState('');
   const [state, setState] = useState<{ busy?: boolean; error?: string }>({});
@@ -150,14 +153,14 @@ function AddDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (w: Promise
     <dialog ref={ref} onClose={onClose} aria-labelledby="add-title">
       <h2 id="add-title">Add data</h2>
       {state.error && <p className="bad" role="alert">{state.error}</p>}
-      <form onSubmit={(e) => { e.preventDefault(); if (path.trim()) void go(post('/api/add', { path: path.trim() })); }}>
+      {!shared && <><form onSubmit={(e) => { e.preventDefault(); if (path.trim()) void go(post('/api/add', { path: path.trim() })); }}>
         <label htmlFor="path">Folder or file on this computer</label>
         <div className="inline">
           <input id="path" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/Users/you/Documents/exports" autoFocus />
           <button className="btn primary" disabled={!path.trim() || state.busy}>Add</button>
         </div>
       </form>
-      <p className="muted">Best for large folders, because nothing is uploaded through the browser.</p>
+      <p className="muted">Best for large folders, because nothing is uploaded through the browser.</p></>}
       <form onSubmit={(e) => { e.preventDefault(); if (url.trim()) void go(addWeb(url.trim(), pages)); }}>
         <label htmlFor="url">Web page or file address</label>
         <div className="inline">

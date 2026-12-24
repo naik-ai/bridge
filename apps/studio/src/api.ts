@@ -1,3 +1,16 @@
+import { createContext } from 'react';
+
+export const ROLES = ['viewer', 'reviewer', 'editor', 'admin', 'owner'] as const;
+export type Role = (typeof ROLES)[number];
+export const atLeast = (have: Role, need: Role) => ROLES.indexOf(have) >= ROLES.indexOf(need);
+/** What the person here may do. On one's own computer, everything. */
+export const Access = createContext<{ shared: boolean; role: Role; org: string; exports: Role; me: string }>({ shared: false, role: 'owner', org: '', exports: 'viewer', me: '' });
+
+/** On a shared engine every request about data goes to one workspace. */
+let base = '';
+export const setBase = (b: string) => { base = b; };
+export const url = (u: string) => (/^\/api\/(account|orgs|workspaces)\b/.test(u) ? u : base + u);
+
 export type Column = { name: string; type: string };
 export type Table = { name: string; rows: number; derived: boolean; output: boolean; columns: Column[] };
 export type Mapping = { source_column: string; target_column: string; how: string; source_type: string; format: string };
@@ -24,7 +37,7 @@ export type Decision = {
   id: number; kind: string; key: string; value: string; status: string; author: string; note: string | null; created_at: string;
 };
 export type State = {
-  workspace: string; pending: number; stale: boolean; built_at: string | null;
+  workspace: string; keep_builds: number; pending: number; stale: boolean; built_at: string | null;
   job: { running: boolean; step: string; error: string | null };
   summary: null | {
     files: Record<string, number>; layouts: number; reviews: number; cell_issues: number;
@@ -40,8 +53,9 @@ export type Trace = {
   values: { column: string; value: unknown; source_column: string; source_value: string | null; cell: string | null; how: string; format: string; invalid: boolean; sure: number | null }[];
 };
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url(path), init);
+  if (res.status === 401 && base) window.location.reload();
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { detail?: unknown } | null;
     throw new Error(typeof body?.detail === 'string' ? body.detail : `Request failed (${res.status})`);
@@ -49,9 +63,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export const get = <T,>(url: string) => request<T>(url);
-export const post = <T,>(url: string, body?: unknown) =>
-  request<T>(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+export const get = <T,>(path: string) => request<T>(path);
+export const post = <T,>(path: string, body?: unknown) =>
+  request<T>(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
 
 export function upload(files: File[]) {
   const form = new FormData();

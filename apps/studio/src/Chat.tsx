@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowUp, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { State } from './api';
+import { type State, url } from './api';
 
 type Msg = { role: 'user' | 'assistant'; content: string; steps?: string[]; error?: string };
 const DOING: Record<string, string> = {
@@ -28,7 +28,7 @@ export function Chat({ agent, ask, onClose }: { agent?: State['agent']; ask?: { 
     setText(''); setBusy(true);
     const patch = (f: (m: Msg) => Msg) => setMsgs((all) => [...all.slice(0, -1), f(all[all.length - 1]!)]);
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetch(url('/api/chat'), {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ messages: history.filter((m) => m.content).map(({ role, content: c }) => ({ role, content: c })) }),
       });

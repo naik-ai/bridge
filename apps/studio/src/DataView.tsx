@@ -1,13 +1,14 @@
 import { useQuery } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Database, Download, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type Filter, type Page, type Row, type Table, type Trace, get, num, post } from './api';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { type Filter, type Page, type Row, type Table, type Trace, get, num, post, url, Access, atLeast } from './api';
 
 const ROW = 30, BLOCK = 200;
 const numeric = (t: string) => /INT|DECIMAL|DOUBLE/.test(t);
 
 export function DataView({ version, tables, table, onTable }: { version: string; tables: Table[]; table?: string; onTable: (t: string) => void }) {
   const [pg, setPg] = useState(false);
+  const may = useContext(Access);
   const current = tables.find((t) => t.name === table) ?? [...tables].filter((t) => !t.derived).sort((a, b) => b.rows - a.rows)[0] ?? tables[0];
   if (!current) return <p className="empty">No tables were found in these files. Check Review for reasons.</p>;
   return (
@@ -17,10 +18,10 @@ export function DataView({ version, tables, table, onTable }: { version: string;
           <button key={t.name} aria-current={t === current ? 'true' : undefined} onClick={() => onTable(t.name)}>
             <span>{t.name}</span><small>{num(t.rows)}</small>
           </button>))}
-        <h3>Export</h3>
-        {[['csv', 'CSV files'], ['xlsx', 'Excel workbook'], ['parquet', 'Parquet files'], ['duckdb', 'DuckDB file'], ['json', 'JSON files'], ['sql', 'SQL script']].map(([f, l]) => (
-          <a key={f} href={`/api/export/${f}`} download><Download size={14} aria-hidden /><span>{l}</span></a>))}
-        <button className="row" onClick={() => setPg(true)}><Database size={14} aria-hidden /><span>PostgreSQL</span></button>
+        {atLeast(may.role, may.exports) && <h3>Export</h3>}
+        {atLeast(may.role, may.exports) && [['csv', 'CSV files'], ['xlsx', 'Excel workbook'], ['parquet', 'Parquet files'], ['duckdb', 'DuckDB file'], ['json', 'JSON files'], ['sql', 'SQL script']].map(([f, l]) => (
+          <a key={f} href={url(`/api/export/${f}`)} download><Download size={14} aria-hidden /><span>{l}</span></a>))}
+        {atLeast(may.role, 'admin') && <button className="row" onClick={() => setPg(true)}><Database size={14} aria-hidden /><span>PostgreSQL</span></button>}
         {pg && <PostgresDialog onClose={() => setPg(false)} />}
       </aside>
       <GridView key={current.name} version={version} table={current} />
@@ -159,7 +160,7 @@ function TracePanel({ version, table, id, onClose }: { version: string; table: s
       {t.data && <>
         <p className="path">{t.data.file}</p>
         <p className="muted">{[t.data.sheet && (t.data.page ? t.data.sheet : `Sheet ${t.data.sheet}`), t.data.page && `Page ${t.data.page}`, `Row ${num(t.data.row)}`].filter(Boolean).join(' · ')}</p>
-        {t.data.picture && <PagePicture src={`/api/evidence/${encodeURIComponent(table)}/${id}`} label={`Page ${t.data.page} of ${t.data.file}, with row ${t.data.row} marked`} />}
+        {t.data.picture && <PagePicture src={url(`/api/evidence/${encodeURIComponent(table)}/${id}`)} label={`Page ${t.data.page} of ${t.data.file}, with row ${t.data.row} marked`} />}
         <table className="mini"><thead><tr><th>Column</th><th>In the file</th><th>In the database</th></tr></thead>
           <tbody>{t.data.values.map((v) => (
             <tr key={v.column}><td>{v.column}<small>{v.source_column}{v.cell ? ` (${v.cell})` : ''}</small></td><td>{v.source_value ?? <i>empty</i>}</td>
