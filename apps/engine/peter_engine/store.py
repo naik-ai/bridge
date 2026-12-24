@@ -9,6 +9,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import tarfile
@@ -104,6 +105,11 @@ def _output(name: str, spec: Any) -> tuple[str, dict]:
     return slug(name), {"columns": names, "sources": sources}
 
 
+def readable(name: str) -> str:
+    """Names of files are bytes, and old ones are not always UTF-8. Those bytes are then read as Western European."""
+    return re.sub("[\udc80-\udcff]", lambda m: bytes([ord(m[0]) - 0xDC00]).decode("cp1252", "replace"), name)
+
+
 class Workspace:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
@@ -147,6 +153,7 @@ class Workspace:
     def put(self, f: Path, name: str, origin: str, counts: dict[str, int]) -> int | None:
         """Add a file that came from a known place. A newer version of the same place takes over from the older one,
         which stays on disk with its history. Returns the id of the file's own entry."""
+        name, origin = readable(name), readable(origin)
         touched: list[tuple[str, str | None]] = []
         self._touched = touched
         self._add(f, name, counts, 0)
@@ -338,6 +345,7 @@ class Workspace:
 
         def take(src: Any, member: str) -> bool:
             nonlocal left
+            member = readable(member)
             tmp = self.root / "tmp" / hashlib.sha256(f"{name}!{member}".encode()).hexdigest()
             try:
                 with tmp.open("wb") as out:
@@ -353,8 +361,16 @@ class Workspace:
                 tmp.unlink(missing_ok=True)
 
         try:
-            if tarfile.is_tarfile(f):
-                with tarfile.open(f) as t:
+            with f.open("rb") as src:
+                mode = (
+                    "r:gz" if src.read(2) == b"\x1f\x8b" else "r:*"
+                )  # by chance, packed data can pass for a plain tar
+            try:
+                t = tarfile.open(f, mode)  # noqa: SIM115
+            except tarfile.TarError:
+                t = None
+            if t:
+                with t:
                     for m in t:
                         if m.isfile() and not junk(PurePosixPath(m.name)):
                             if not take(t.extractfile(m), m.name):

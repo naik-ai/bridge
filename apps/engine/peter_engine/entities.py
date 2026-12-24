@@ -625,10 +625,20 @@ def relationships(b: Builder) -> None:
         low, high = con.execute(f"SELECT min({q(c)}), max({q(c)}) FROM {q(ds)}").fetchone()
         return low in (0, 1) and high - low + 1 == stats[ds, c][0]
 
+    @cache
+    def coded(ds: str, c: str) -> bool:
+        """Whether a column holds codes of one long pattern, such as E01010569. Two lists share those only on purpose."""
+        if b.columns[ds][c] != "VARCHAR" or stats[ds, c][2] < 5:
+            return False
+        share = con.execute(
+            f"SELECT avg(regexp_full_match({q(c)}, '[A-Z]{{1,3}}[0-9]{{5,}}')::INT) FROM {q(ds)} WHERE {q(c)} IS NOT NULL"
+        ).fetchone()[0]
+        return share >= 0.95
+
     for (ds, c), (n, _nn, d, _w) in stats.items():
         if not d:
             continue
-        options = []
+        options, published = [], set()
         own = naming.own(c, tag[ds], ds)
         for kd, kc in near.get((ds, c), ()):
             if kd == ds or b.columns[ds][c] != b.columns[kd][kc]:
@@ -637,9 +647,10 @@ def relationships(b: Builder) -> None:
             if NAMELESS.fullmatch(c) or NAMELESS.fullmatch(kc) or {c, kc} & PERIODS:
                 continue  # nothing says what the column holds, and rows of one month are not about the same thing
             named = naming.agree(c, tag[ds], kd, kc, tag[kd])
+            code = not named and coded(ds, c) and coded(kd, kc)
             if is_int and not named:
                 continue  # small integers overlap by accident
-            if own and c != kc and (not named or (ds, c) in keys):
+            if not code and own and c != kc and (not named or (ds, c) in keys):
                 continue
             if min(d, stats[(kd, kc)][0]) < 3 and (named < 2 or not naming.split(kc, tag[kd])[1]):
                 continue  # in very short lists anything can agree, so both names have to say it is an identifier
@@ -663,9 +674,14 @@ def relationships(b: Builder) -> None:
             inc = hit / d
             if inc >= (0.6 if named == 3 else 0.9):
                 options.append((named, inc, kd, kc))
+                published |= {(kd, kc)} if code else set()
         if (ds, c) in keys:  # a key that points at another key is only a link if names agree
             # and say it is an identifier: two lists of organisations both have a phone number
-            options = [o for o in options if o[0] and naming.split(o[3], tag[o[2]])[1] and stats[(o[2], o[3])][0] >= n]
+            options = [
+                o
+                for o in options
+                if stats[o[2:]][0] >= n and (o[2:] in published or o[0] and naming.split(o[3], tag[o[2]])[1])
+            ]
         if not options:
             continue
         named, inc, kd, kc = max(options)

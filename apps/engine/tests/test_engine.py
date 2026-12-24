@@ -513,6 +513,19 @@ def test_xml_entities_and_gzip_bombs_are_refused(tmp_path):
     assert "entities" in got["in/x.xml"] and "suspicious size" in got["in/big.csv.gz!big.csv"]
 
 
+def test_file_names_in_an_old_encoding(tmp_path):
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT, encoding="latin-1") as t:
+        i = tarfile.TarInfo("caf\u00e9.csv")
+        i.size = 18
+        t.addfile(i, io.BytesIO(b"Name,Amount\nA,1.5\n"))
+    ws, con = quick(tmp_path, {"a.tar": buf.getvalue(), "b.csv": "City,Pop\nX,1\n"})
+    assert "in/a.tar!caf\u00e9.csv" in {r["path"] for r in ws.rows("SELECT path FROM sources WHERE status='parsed'")}
+
+
 def test_tar_gz_and_single_gz(tmp_path):
     import gzip
     import io
@@ -1677,23 +1690,62 @@ def test_an_answer_about_two_columns_holds_for_later_layouts(tmp_path, answer, c
     assert {c for (c,) in got if c.startswith("testing")} == columns
 
 
+def test_a_list_with_new_headings_goes_on_in_one_table(tmp_path):
+    """Prefixes, abbreviations, cut-off names and names that only the contents explain, in another order."""
+    streets = [f"{i} High Street" for i in range(1, 13)]
+    first = "Property ID,Address,Fuel,Net Amount,Special Responsibility Allowance,Officer\n" + "".join(
+        f"P{i},{a},{'gas oil coal'.split()[i % 3]},{i}.50,{i}.25,Clerk {i}\n" for i, a in enumerate(streets)
+    )
+    later = "V Officer,V SRA,V Property ID,V Place,V Amount\n" + "".join(
+        f"Clerk {i},{i}.75,P{i},{a},{i}.60\n" for i, a in enumerate(streets)
+    )
+    beside = "Property ID,Address,Fuel,Net Amount\n" + "".join(f"P{i},{a},gas,{i}.50\n" for i, a in enumerate(streets))
+    ws, con = quick(tmp_path, {"homes/lets 2021.csv": first, "homes/lets 2022.csv": later,
+                               "homes/lets raw.csv": beside.replace("Net Amount", "Rent,Band,Floor,Lift").replace(".50", ".50,A,1,no")})  # fmt: skip
+    at = dict(con.execute("SELECT file, dataset FROM _meta.parts").fetchall())
+    table = at["in/homes/lets 2021.csv"]
+    assert at["in/homes/lets 2022.csv"] == table != at["in/homes/lets raw.csv"]
+    cols = {r[0] for r in con.execute(f"DESCRIBE {table}").fetchall()}
+    assert {"net_amount"} <= cols and len({"amount", "v_amount"} & cols) == 1  # never one sum under two meanings
+    got = con.execute(
+        f"SELECT count(*), count(address), count(special_responsibility_allowance), count(net_amount) FROM {table}"
+    )
+    assert got.fetchone() == (24, 24, 24, 12)
+    con.close()
+    (told,) = [r for r in query.reviews(ws) if r["kind"] == "same_layout"]
+    o = told["options"][0]
+    ws.decide(o["kind"], o["key"], o["value"])
+    build.update(ws)
+    assert len(set(dict(query.connect(ws).execute("SELECT file, dataset FROM _meta.parts").fetchall()).values())) == 3
+
+
+def test_standard_codes_link_tables_whatever_the_columns_are_called(tmp_path):
+    code = [f"E0101{i:04}" for i in range(30)]
+    crime = "Offence,Area\n" + "".join(f"O{i},{code[i % 25]}\n" for i in range(60))
+    people = "zone11cd,Residents\n" + "".join(f"{c},{1500 + i * 7}\n" for i, c in enumerate(code))
+    ws, con = quick(tmp_path, {"crime.csv": crime, "census.csv": people})
+    assert ("crime", "area", "census", "zone11cd") in con.execute(
+        "SELECT from_table, from_column, to_table, to_column FROM _meta.relationships"
+    ).fetchall()
+
+
 def test_a_confirmed_change_of_layout_is_not_asked_about_again(tmp_path):
     def of(n: int, *cols: str) -> str:
         return ",".join(cols) + "\n" + "".join(",".join(f"{c[:2]}{n}{i}" for c in cols) + "\n" for i in range(1, 15))
 
-    old = ["Ratepayer", "Property Reference", "Relief Type", "Reason Written Off"]
-    ws, con = quick(tmp_path, {"credits/written 2021.csv": of(1, *old, "Officer"),
-                               "credits/written 2022.csv": of(2, *old[:3], "Cause", "Clerk")})  # fmt: skip
+    old = ["Ratepayer", "Property Reference", "Relief Type", "Parish"]
+    ws, con = quick(tmp_path, {"credits/written 2021.csv": of(1, *old, "Officer", "Reason", "Ledger"),
+                               "credits/written 2022.csv": of(2, *old, "Cause", "Clerk", "Folio")})  # fmt: skip
     con.close()
     (ask,) = [r for r in query.reviews(ws) if r["kind"] == "group"]
     ws.decide("merge_families", ask["key"], True)
-    (tmp_path / "in/credits/written 2023.csv").write_text(of(3, *old[:3], "Decided By", "Approver"))
+    (tmp_path / "in/credits/written 2023.csv").write_text(of(3, *old, "Decided By", "Approver", "Volume"))
     (tmp_path / "in/elsewhere").mkdir()
-    (tmp_path / "in/elsewhere/refunds.csv").write_text(of(4, *old[:3], "Counter", "Till"))
+    (tmp_path / "in/elsewhere/refunds.csv").write_text(of(4, *old, "Counter", "Till", "Shift"))
     ws.add_path(tmp_path / "in")
     build.update(ws)
     seen = query.reviews(ws)
-    assert [r["evidence"]["b"][:3] for r in seen if r["kind"] == "group"] == [old[:3]]  # the other folder's list
+    assert [r["evidence"]["b"][:4] for r in seen if r["kind"] == "group"] == [old]  # the other folder's list
     (told,) = [r for r in seen if r["kind"] == "same_layout"]
     con = query.connect(ws)
     count = "SELECT count(DISTINCT file) FROM _meta.parts WHERE file LIKE '%written%' GROUP BY dataset"

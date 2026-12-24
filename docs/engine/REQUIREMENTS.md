@@ -109,7 +109,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 18 | Every screen looked at with large data | Partial | Looked at with 816 files and 601 tables, on desktop and phone sizes. The pipeline draws the 12 largest and finds the rest. Not with hundreds of columns |
 | 19 | Accounts, organisations, roles, invitations, assignments, retention | Tested | Also driven in a browser |
 | 20 | Installers | Tested | Mac (Apple, Intel) and Windows built, installed and run in CI. On Windows for ARM the x64 one runs. Blocked: signing certificates |
-| 21 | 10,000 files, 25 million records | Tested | 100 million not tried |
-| 22 | The final folder challenge | Partial | Two draws of unseen files, 909 in all, no row lost, loaded into PostgreSQL. Second draw, first run: 4 urgent questions for 484 files. No answer key for its tables and links; the assistant's part needs a key |
+| 21 | 10,000 files, 25 million records | Tested | 103.9 million records in 462 s on 4 CPUs and 16 GB |
+| 22 | The final folder challenge | Partial | Two draws of unseen files, 909 in all, no row lost, loaded into PostgreSQL. Second draw, first run: 4 urgent questions for 484 files. Against a blind key: all joins right, 70% of the pairs that belong together joined, 2 of 20 links. The assistant's part needs a key |
 | 23 | Reviewable work, one record | Done | Pull request 2 |
 | 24 | Final report | Partial | Readiness table in STATUS. The product is not finished, so neither is the report |

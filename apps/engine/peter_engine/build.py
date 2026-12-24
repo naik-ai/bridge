@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from . import changes, contracts, entities, intake, personal, quality, readers, 
 from .store import Workspace, now
 from .typing_ import MACROS, SAMPLE, Kind, cast_sql, combine, decide, profile, profile_many
 
+VERSIONS = {"raw", "clean", "cleaned", "summary", "totals", "lookup", "metadata"}  # another table on the same subject
 MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
 
@@ -191,6 +193,7 @@ class Builder:
         self.dec = ws.active()
         self.parts: list[Part] = []
         self.reviews: dict[str, dict] = {}
+        self.seen_values: dict[tuple[str, int], set[str]] = {}
         self.unplaced: list[dict] = []
         self.links: list[tuple] = []
         self.copies: list[tuple[Part, Part, int]] = []
@@ -229,7 +232,11 @@ class Builder:
         name = f"build_{self.ws.rows('SELECT coalesce(max(id), 0) + 1 AS n FROM builds')[0]['n']:05d}.duckdb"
         tmp = self.ws.root / "builds" / (name + ".part")
         tmp.unlink(missing_ok=True)
+        shutil.rmtree(f"{tmp}.tmp", ignore_errors=True)  # what a build that was cut off had put aside
         self.con = duckdb.connect(str(tmp))
+        self.con.execute(
+            "SET memory_limit='60%'"
+        )  # Python and the operating system need some too; the rest goes to disk
         try:
             self.con.execute("CREATE SCHEMA _meta")
             for m in MACROS:
@@ -506,10 +513,19 @@ class Builder:
 
             def work(p: Part) -> list[tuple]:
                 con = connection()
-                con.execute(f"CREATE OR REPLACE TEMP TABLE _t_body AS FROM {self.body(p)}")
-                counts = dict(con.execute("SELECT _status, count(*) FROM _t_body GROUP BY 1").fetchall())
-                con.execute("DELETE FROM _t_body WHERE _status != 'record'")
-                stats = profile(con, "_t_body", [f"c{c}" for c in p.region.cols], counts.get("record", 0))
+                # Only the rows left out are written down: a copy of a very long table does not fit in memory.
+                body = self.body(p)
+                con.execute(
+                    f"CREATE OR REPLACE TEMP TABLE _t_left AS SELECT _row, _status FROM {body} WHERE _status!='record'"
+                )
+                counts = dict(con.execute("SELECT _status, count(*) FROM _t_left GROUP BY 1").fetchall())
+                n = con.execute(f"SELECT count(*) FROM {body}").fetchone()[0] - sum(counts.values())
+                if n:
+                    counts["record"] = n
+                kept = (
+                    self.body(p, " AND _row NOT IN (SELECT _row FROM _t_left)") if counts.keys() - {"record"} else body
+                )
+                stats = profile(con, kept, [f"c{c}" for c in p.region.cols], n)
                 return [(p, counts, stats)]
 
             def work_many(some: list[Part]) -> list[tuple]:
@@ -691,7 +707,7 @@ class Builder:
             s, g, shared = best
             tell, need = sum(map(semantics.telling, shared)), min(2, len(a.keys))
             if not forced and s < MERGE_AT:
-                forced = self._successor(f, groups, fams, decided)
+                forced = self._successor(f, groups, fams, decided) or self._continued(f, groups, fams, decided, about)
             if forced:
                 leader[f] = forced
             elif g and s >= self._enough(a, fams[g][0], shared) and len(shared) >= min(3, len(a.keys)) and tell >= need:
@@ -704,7 +720,9 @@ class Builder:
             else:
                 leader[f] = f
                 loose = (
-                    any(x.grid["kind"] in PRINTED or x.source["ext"] == "docx" for x in (a, fams[g][0])) if g else False
+                    any(x.grid["kind"] in PRINTED or x.source["ext"] in ("docx", "doc") for x in (a, fams[g][0]))
+                    if g
+                    else False
                 )
                 if s >= (MERGE_AT if loose else SUGGEST_AT) and tell >= 2:
                     pair = "|".join(sorted((f, g)))
@@ -865,17 +883,27 @@ class Builder:
                 m.keys, m.how = keys, how
 
     def _values(self, p: Part, i: int) -> set[str]:
+        if (p.id, i) in self.seen_values:
+            return self.seen_values[p.id, i]
         c = f"c{p.region.cols[i]}"
         got = self.con.execute(
-            f"SELECT DISTINCT lower(trim({c})) FROM {self.body(p)} WHERE _status='record' AND NOT blank({c}) LIMIT 5000"
+            f"SELECT DISTINCT lower(trim({c})) FROM {self.body(p)} WHERE _status='record' AND NOT blank({c}) "
+            "ORDER BY 1 LIMIT 5000"
         )
-        return {v for (v,) in got.fetchall()}
+        got = self.seen_values[p.id, i] = {v for (v,) in got.fetchall()}
+        return got
 
     def _alike(self, a: Part, i: int, b: Part, j: int) -> bool:
         if "integer" in (a.kinds[i].kind, b.kinds[j].kind):
             return False  # small whole numbers agree by chance
         x, y = self._values(a, i), self._values(b, j)
         return min(len(x), len(y)) >= 2 and len(x & y) >= 0.5 * min(len(x), len(y))
+
+    def _same_values(self, a: Part, i: int, b: Part, j: int) -> bool:
+        """The same without any help from place or name, so a few words such as yes and no are not enough."""
+        few = min(len(self._values(a, i)), len(self._values(b, j)))
+        both = len(self._values(a, i) & self._values(b, j))
+        return self._alike(a, i, b, j) and (few >= 10 or few >= 3 and both >= 0.8 * few)
 
     def _successor(self, f: str, groups: dict, fams: dict, decided: dict) -> str | None:
         """One publisher's list after it renamed some headings: as many columns, in the same places, and each renamed
@@ -930,6 +958,86 @@ class Builder:
                     )
                     return g
         return None
+
+    def _continued(self, f: str, groups: dict, fams: dict, decided: dict, about: dict) -> str | None:
+        """One publisher's list whose headings, order and number of columns changed. Within a folder, most columns of
+        the smaller layout must have a counterpart in the other, by name or by what they hold."""
+        a = fams[f][0]
+        plain = lambda p: "no_header" not in p.region.issues and p.grid["kind"] not in NESTED
+        if a.grid["kind"] in NESTED:
+            return None
+        sources = lambda x: {p.source["id"] for p in fams[x]}
+        words = lambda p: set((_called(p) or "").split("_"))
+        numbers = lambda p: re.findall(r"\d{4,}", Path(p.source["path"].split("!")[-1]).stem)
+        report = lambda p: p.grid["kind"] in PRINTED or p.source["ext"] in ("docx", "doc")
+        here = [p for p in self.parts if _folder_path(p) == _folder_path(a)]
+        names = {_called(p) for p in here}
+        collection = len(names) >= 8 and len(names) >= 0.5 * len({p.source["id"] for p in here})
+        best: tuple[float, str, str, list] | None = None
+        for g, members in groups.items():
+            if any(decided.get("|".join(sorted((f, x)))) is False or sources(f) & sources(x) for x in members):
+                continue  # sheets beside each other in one workbook are kept apart by whoever made it
+            if about[f] and any(about[x] and not about[f] & about[x] for x in members):
+                continue
+            for x in members:
+                b = fams[x][0]
+                if _folder_path(a) != _folder_path(b) or plain(a) != plain(b) or b.grid["kind"] in NESTED:
+                    continue
+                if collection and not words(a) & words(b) or (words(a) ^ words(b)) & VERSIONS:
+                    continue
+                if numbers(a) and numbers(a) == numbers(b) and words(a) != words(b):
+                    continue  # two files on the same days under two names hold two things
+                if not plain(a):  # lists without headings: the same columns in the same places
+                    n = len(a.keys)
+                    if n < 3 or [semantics._family(k.kind) for k in a.kinds] != [
+                        semantics._family(k.kind) for k in b.kinds
+                    ]:
+                        continue
+                    held = sum(self._same_values(a, i, b, i) for i in range(n))
+                    if held >= max(2, 0.5 * n) and (not best or held / n > best[0]):
+                        best = (held / n, g, x, list(zip(a.keys, b.keys)))
+                    continue
+                at = lambda p, k: p.keys.index(k)
+                pairs = semantics.align(
+                    a.kind_map, b.kind_map, lambda i, j, b=b: self._same_values(a, at(a, i), b, at(b, j))
+                )
+                count = lambda p: sum(k not in semantics.WRAPPER and not semantics.dated(k) for k in p.keys)
+                few, many = sorted((count(a), count(b)))
+                tell = sum(semantics.telling(i) or semantics.telling(j) for i, j in pairs)
+                periods = few == many == len(pairs) and _called(a) == _called(b) and (len(a.keys) > few < len(b.keys))
+                # Small tables inside reports share headings such as action, outcome and date without being one list.
+                most = 5 if report(a) and report(b) else 3
+                if periods or (
+                    len(pairs) >= most and tell >= 2 and len(pairs) >= 0.6 * few and len(pairs) >= 0.4 * many
+                ):
+                    score = len(pairs) / max(many, 1)
+                    if not best or score > best[0]:
+                        best = (score, g, x, pairs)
+        if not best:
+            return None
+        score, g, x, pairs = best
+        b, named = fams[x][0], dict(pairs)
+        # A heading that moves to another column's name must not meet a column that already has it.
+        free = lambda k, v: v == k or v not in a.keys or v in named and named[v] != v
+        named = {k: v for k, v in pairs if v != k and free(k, v)}
+        renamed = [f"{a.region.names[a.keys.index(k)]} = {b.region.names[b.keys.index(v)]}" for k, v in named.items()]
+        for m in fams[f]:
+            m.date_source = {named.get(k, k): v for k, v in m.date_source.items()}
+            m.how = ["name or values" if k in named else h_ for k, h_ in zip(m.keys, m.how)]
+            m.keys = [named.get(k, k) for k in m.keys]
+        pair = "|".join(sorted((f, x)))
+        self.review(
+            "same_layout",
+            pair,
+            f"{a.grid['where']} was joined to an earlier layout of its list",
+            f"It is in the same folder as {b.grid['where']}, and {len(pairs)} columns have a counterpart there."
+            + (f" Renamed: {'; '.join(renamed)}." if renamed else ""),
+            "Nothing, unless it is a different list.",
+            sum(m.counts.get("record", 0) for m in fams[f]),
+            {"a": a.region.names, "b": b.region.names},
+            [dict(label="Keep separate", kind="merge_families", key=pair, value=False)],
+        )
+        return g
 
     def _taught(self, f: str, g: str, s: float, group: list[str], fams: dict[str, list[Part]]) -> bool:
         """A person has said that a list goes on although its columns changed. A later change to that list, in the same

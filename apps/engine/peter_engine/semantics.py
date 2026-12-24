@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Callable
 from functools import cache
 
 # concept -> (required type or None, role, names). Net, gross and VAT stay separate on purpose, as do
@@ -359,7 +360,7 @@ _MONTH = (
     "|november|december"
 )
 PERIOD = re.compile(
-    rf"_?(?:({_MONTH})(_?\d{{2}}|_?\d{{4}})?|\d{{4}}_({_MONTH})|[a-z]{{0,2}}_?(1[89]|20)\d\d(_\d\d?){{0,2}}"
+    rf"_?(?:({_MONTH})(_?\d{{2}}|_?\d{{4}})?|\d{{4}}_({_MONTH})|[a-z]{{0,2}}_?(1[89]|20)\d\d(_(?:\d\d?|(?:19|20)\d\d)){{0,2}}"
     r"|q[1-4](_?\d{2,4})?|\d{4}_q[1-4])"
 )
 
@@ -394,6 +395,73 @@ def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:
     w = lambda k: 1.5 if k in CONCEPTS else 0 if dated(k) or k in WRAPPER else 1.0 if telling(k) else 0.3
     union = sum(w(k) for k in {*a, *b})
     return (sum(map(w, shared)) / union if union else 0.0), shared
+
+
+def bare(keys: list[str]) -> dict[str, str]:
+    """Headings without a first word that nearly all of them carry, such as p_ or properties_. {key: short key}"""
+    first = Counter(k.split("_")[0] for k in keys if "_" in k)
+    common = {w for w, n in first.items() if n >= 3 and n >= 0.6 * len(keys)}
+    short = {k: k.partition("_")[2] if k.split("_")[0] in common else k for k in keys}
+    return short if len(set(short.values())) == len(short) else {k: k for k in keys}
+
+
+def _named_alike(a: str, b: str) -> int:
+    """How sure two headings are one name: 3 the same letters, 2 a slip, a cut-off or an abbreviation, 1 one is a
+    part of the other, 0 no sign of it."""
+    x, y = squeeze(a), squeeze(b)
+    if x == y:
+        return 3
+    if re.sub(r"\d", "", a) == re.sub(r"\d", "", b):
+        return 0  # address_1 and address_2
+    if one_letter_apart(x, y):
+        return 2
+    few, many = sorted((a.split("_"), b.split("_")), key=len)
+    if len(few) == len(many) and all(
+        p[:3] == q[:3] and (p.startswith(q) or q.startswith(p)) for p, q in zip(few, many)
+    ):
+        return 2  # dist_to_ke, odo and waiting_list_no
+    if len(few) == 1 and len(many) > 2 and few[0] == "".join(w[:1] for w in many):
+        return 2  # sra
+    return 1 if set(few) <= set(many) and len(many) <= len(few) + 3 else 0
+
+
+def align(a: dict[str, str], b: dict[str, str], alike: Callable[[str, str], bool]) -> list[tuple[str, str]]:
+    """Which column of one layout is which of the other, one to one: by name, then, where names say nothing, by
+    `alike`, which compares what two columns hold. Columns for a period and those publishers put on any table are
+    left out."""
+    use = [[k for k in x if k not in WRAPPER and not dated(k)] for x in (a, b)]
+    na, nb = map(bare, use)
+    left, right = map(list, use)
+    pairs: list[tuple[str, str]] = []
+
+    def take(x: str, y: str) -> None:
+        pairs.append((x, y))
+        left.remove(x)
+        right.remove(y)
+
+    money = {*MONEY, "vat_amount", "net", "gross", "vat", "tax"}
+
+    def fits(x: str, y: str) -> bool:
+        p, q = na[x], nb[y]
+        if {p, q} <= money and p.removesuffix("_amount") != q.removesuffix("_amount"):
+            return False  # with and without tax are different sums, however the headings read
+        return compatible(_family(a[x]), b[y])
+
+    for x in [x for x in left if x in right and fits(x, x)]:
+        take(x, x)
+    for sure in (3, 2, 1):
+        found = [(x, y) for x in left for y in right if fits(x, y) and _named_alike(na[x], nb[y]) >= sure]
+        one, two = Counter(x for x, _ in found), Counter(y for _, y in found)
+        for x, y in found:
+            if one[x] == two[y] == 1:  # with two candidates the name does not say which
+                take(x, y)
+    if len(pairs) < 0.3 * min(map(len, use)):
+        return pairs  # what the columns hold can complete a match, not make one
+    for x in list(left):
+        same = [y for y in right if fits(x, y) and alike(x, y)]
+        if len(same) == 1:
+            take(x, same[0])
+    return pairs
 
 
 MONEY = ("amount", "net_amount", "gross_amount")
