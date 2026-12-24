@@ -18,7 +18,7 @@ export function DataView({ version, tables, table, onTable }: { version: string;
             <span>{t.name}</span><small>{num(t.rows)}</small>
           </button>))}
         <h3>Export</h3>
-        {[['csv', 'CSV files'], ['xlsx', 'Excel workbook'], ['parquet', 'Parquet files'], ['duckdb', 'DuckDB file']].map(([f, l]) => (
+        {[['csv', 'CSV files'], ['xlsx', 'Excel workbook'], ['parquet', 'Parquet files'], ['duckdb', 'DuckDB file'], ['json', 'JSON files'], ['sql', 'SQL script']].map(([f, l]) => (
           <a key={f} href={`/api/export/${f}`} download><Download size={14} aria-hidden /><span>{l}</span></a>))}
         <button className="row" onClick={() => setPg(true)}><Database size={14} aria-hidden /><span>PostgreSQL</span></button>
         {pg && <PostgresDialog onClose={() => setPg(false)} />}

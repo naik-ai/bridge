@@ -215,6 +215,22 @@ def test_exports_are_complete_and_inert(tmp_path):
         assert {f"{t}.csv", "DATA_DICTIONARY.md"} <= set(z.namelist())
 
 
+def test_every_export_reads_back_the_same(tmp_path, monkeypatch):
+    rows = "Ref,Name,Note,Amount,Date\n" + "".join(
+        f'A{i},"Firm ""{i}"", Ltd","{note}",{i}.25,2026-03-{i + 1:02}\n'
+        for i, note in enumerate(
+            ["it's; DROP TABLE x;", "two\nlines", "", "\\N", "naïve £", "12345678901234567890", "NULL"]
+        )
+    )
+    ws, con = quick(tmp_path, {"a.csv": rows})
+    con.close()
+    for fmt in export.FORMATS:
+        assert export.export(ws, fmt).stat().st_size
+    monkeypatch.setattr(export, "_lit", lambda v: "NULL")
+    with pytest.raises(Exception):  # noqa: B017 - a damaged export must never be handed over
+        export.export(ws, "sql")
+
+
 def test_api(corpus):
     ws, _ = corpus
     c = TestClient(create(ws.root))

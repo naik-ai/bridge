@@ -19,7 +19,7 @@ def main() -> None:
     sub.add_parser("add", help="add files or folders").add_argument("paths", nargs="+")
     sub.add_parser("build", help="read new files and rebuild the database")
     sub.add_parser("serve", help="open the app").add_argument("--port", type=int, default=8765)
-    sub.add_parser("export").add_argument("format", choices=["csv", "parquet", "xlsx", "duckdb"])
+    sub.add_parser("export").add_argument("format", choices=export.FORMATS)
     pg = sub.add_parser("postgres", help="load into a new PostgreSQL schema")
     pg.add_argument("dsn")
     pg.add_argument("--schema", default="peter")
