@@ -1,0 +1,65 @@
+# Local data engine: status
+
+Turns a folder of messy files into a linked database you can trace back to source cells. Engine: `apps/engine`.
+App: `apps/studio`. It runs on one machine and is separate from the cloud dashboard code in `apps/api` and `apps/web`.
+
+## Run it
+
+```bash
+cd apps/studio && pnpm install --ignore-workspace && pnpm build
+cd ../engine && uv venv && uv pip install -e ".[dev]"
+uv run peter serve            # http://localhost:8765
+uv run pytest                 # set PETER_TEST_PG to a PostgreSQL DSN to include the load test
+uv run python evals/score.py  # accuracy
+```
+
+The assistant is optional: `ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart`.
+Column names, samples and query results it reads are sent to the Claude API.
+
+## Design rules
+
+- Originals are stored unchanged by content hash. A build is a pure function of originals plus active decisions, written to
+  a new file and swapped in. Undoing a decision and rebuilding restores the earlier result exactly.
+- Every non-empty source row ends as a record, held back, or set aside with a reason. Otherwise the build fails.
+- Weak evidence produces a question, not a change. Company names merge automatically only on a shared registration number or
+  an identical name after normalising case, punctuation and Ltd/Limited.
+- The assistant can propose decisions. Only a person can approve them.
+
+## Measured
+
+| Check | Data | Result |
+|---|---|---|
+| Records fully correct, no help | Synthetic, seeds 7, 8, 9 | 1002 of 1242 each. All 240 misses are one column headed only "Reference", kept under its own name |
+| Records fully correct after one answer | Same | 1242 of 1242 each |
+| Company links | Same | 28 of 28, 0 false merges |
+| Table links found | nycflights13, real | 5 of 5, 0 extra |
+| Records loaded | nycflights13, real | 367,687 of 367,687 |
+| Build speed | 5,000,000 generated rows, 295 MB CSV, 4 CPUs | 19.7 s, 1.9 GB peak memory |
+| Page of rows | Same | about 30 ms; first page of a sort 0.2 s; middle of a sort 1.8 s |
+
+The synthetic files and the engine have the same author, so those scores show the engine does what was intended, not how it
+copes with files nobody designed. That needs the public-data evaluation below, which has not been run.
+
+## Coverage of the build mandate
+
+| Area | State |
+|---|---|
+| CSV, TSV, Excel, JSON, JSONL, Parquet, nested zip | Working, tested |
+| PDF tables | Ruled tables with real text only. Scans and unruled layouts are reported, not read |
+| Table finding, layout grouping, column naming, types | Working, tested |
+| Review questions, decisions, undo | Working, tested in a browser |
+| Company matching, table links | Working, tested. People and other entity types not built |
+| Source tracing | Working, tested |
+| Unusual amounts, possible duplicates, missing months | Working. No accuracy measured |
+| PostgreSQL, CSV, Excel, Parquet, DuckDB export | PostgreSQL, CSV and Excel tested. Parquet and DuckDB not tested. PostgreSQL is command line only |
+| Data dictionary | Included with CSV and Parquet exports |
+| Pipeline view, data grid, review, SQL | Working, checked in a browser in light, dark and phone width |
+| Assistant | Loop tested against a local stand-in. Never run against Claude |
+| UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Not started. The sites were blocked in the build environment |
+| Target schema defined up front by the user | Not built. Columns can be renamed one at a time through decisions |
+| Charts, saved queries, command palette, resizable panels | Not built |
+| Word, HTML, XML, images, OCR, SQL dumps, cloud and database sources | Not built. Files are reported as unsupported |
+| Incremental rebuild | Unchanged files are not read again, but tables are rebuilt in full |
+| Thousands of files in one workspace | Not measured |
+| Accounts, organisations, encryption at rest | Not built. Single user on one machine |
+| Desktop installer | Not built. Opens in a browser |

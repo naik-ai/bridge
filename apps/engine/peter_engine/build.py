@@ -1,0 +1,854 @@
+"""Build the normalised database from the workspace. Deterministic given files and decisions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from . import entities, quality, readers, regions, semantics
+from .store import Workspace, now
+from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
+
+MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
+
+
+class AccountingError(RuntimeError):
+    """Rows went missing. The build is discarded rather than published."""
+
+
+def q(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def h(*parts: Any) -> str:
+    return hashlib.sha256("\x1f".join(map(str, parts)).encode()).hexdigest()[:16]
+
+
+@dataclass
+class Part:
+    """One table found in one sheet of one file."""
+
+    id: str
+    grid: dict
+    source: dict
+    region: regions.Region
+    status_sql: str
+    kinds: list[Kind] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)
+    how: list[str] = field(default_factory=list)
+    family: str = ""
+    dataset: str = ""
+    counts: dict[str, int] = field(default_factory=dict)
+    held: str = ""
+    date_source: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def path(self) -> str:
+        return self.grid["file"]
+
+    @property
+    def kind_map(self) -> dict[str, str]:
+        return {k: v.kind for k, v in zip(self.keys, self.kinds)}
+
+
+def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: None) -> dict[str, int]:
+    """Read new files only. One bad file never stops the batch."""
+    done: dict[str, int] = defaultdict(int)
+    todo = ws.rows("SELECT * FROM sources WHERE status='pending' ORDER BY id")
+    for i, s in enumerate(todo, 1):
+        progress(f"Reading {i}/{len(todo)}: {s['path']}")
+        status, reason, found = "parsed", None, []
+        try:
+            grids = list(readers.read(ws.blob(s["sha"]), s["ext"]))
+            for idx, g in enumerate(grids):
+                gid = f"{s['sha'][:16]}_{idx}"
+                n, w = readers.write_grid(g, ws.root / "grids" / f"{gid}.parquet", ws.blob(s["sha"]))
+                meta = {**g.meta, "header": g.header}
+                parent = None if g.parent is None else f"{s['sha'][:16]}_{g.parent}"
+                found.append((gid, s["sha"], idx, g.sheet, g.kind, parent, n, w, json.dumps(meta)))
+            if not any(f[6] for f in found):
+                status, reason = "empty", "No cells with content"
+        except readers.Unreadable as e:
+            status, reason, found = e.status, str(e), []
+        except Exception as e:  # reported against the file, never swallowed
+            status, reason, found = "failed", f"{type(e).__name__}: {e}", []
+        with ws.db() as c:
+            c.executemany("INSERT OR REPLACE INTO grids VALUES(?,?,?,?,?,?,?,?,?)", found)
+            c.execute("UPDATE sources SET status=?, reason=? WHERE id=?", (status, reason, s["id"]))
+        done[status] += 1
+    return dict(done)
+
+
+class Builder:
+    def __init__(self, ws: Workspace, progress: Callable[[str], None] = lambda s: None):
+        self.ws, self.progress = ws, progress
+        self.dec = ws.active()
+        self.parts: list[Part] = []
+        self.reviews: dict[str, dict] = {}
+        self.unplaced: list[dict] = []
+
+    def review(
+        self,
+        kind: str,
+        key: str,
+        title: str,
+        why: str,
+        recommend: str,
+        affected: int = 0,
+        evidence: Any = None,
+        options: list[dict] | None = None,
+    ) -> None:
+        """`options` are ready-made decisions: {label, kind, key, value}."""
+        rid = h(kind, key)
+        self.reviews[rid] = dict(
+            id=rid,
+            kind=kind,
+            key=key,
+            title=title,
+            why=why,
+            recommend=recommend,
+            affected=affected,
+            evidence=json.dumps(evidence, default=str),
+            options=json.dumps(options or []),
+        )
+
+    def run(self) -> dict:
+        name = f"build_{len(self.ws.rows('SELECT id FROM builds')) + 1:05d}.duckdb"
+        tmp = self.ws.root / "builds" / (name + ".part")
+        tmp.unlink(missing_ok=True)
+        self.con = duckdb.connect(str(tmp))
+        try:
+            self.con.execute("CREATE SCHEMA _meta")
+            for m in MACROS:
+                self.con.execute(m)
+            steps = [
+                ("Finding tables", self.find_parts),
+                ("Typing columns", self.type_columns),
+                ("Grouping layouts", self.group),
+                ("Loading records", self.load),
+                ("Checking revisions", self.hold_overlaps),
+                ("Resolving organisations", self.resolve),
+                ("Discovering relationships", self.relate),
+                ("Checking quality", self.check),
+                ("Accounting for every row", self.finish),
+            ]
+            for label, fn in steps:
+                self.progress(label)
+                fn()
+            self.con.close()
+            tmp.replace(self.ws.root / "builds" / name)
+        except BaseException:
+            self.con.close()
+            tmp.unlink(missing_ok=True)
+            raise
+        with self.ws.db() as c:
+            c.execute(
+                "INSERT INTO builds(created_at,file,summary) VALUES(?,?,?)", (now(), name, json.dumps(self.summary))
+            )
+        return self.summary
+
+    # ---- 1. tables in grids ------------------------------------------------
+    def find_parts(self) -> None:
+        srcs = {
+            s["sha"]: s
+            for s in self.ws.rows("SELECT * FROM sources WHERE status IN ('parsed','empty') ORDER BY id DESC")
+        }
+        grids = self.ws.rows("SELECT * FROM grids ORDER BY sha, idx")
+        grids.sort(key=lambda g: (srcs[g["sha"]]["path"], g["idx"]) if g["sha"] in srcs else ("", 0))
+        for g in grids:
+            src = srcs.get(g["sha"])
+            if not src:
+                continue
+            meta = json.loads(g["meta"])
+            g["file"] = str(self.ws.root / "grids" / f"{g['id']}.parquet")
+            g["meta"] = meta
+            where = f"{src['path']}" + (f" › {g['sheet']}" if g["sheet"] else "")
+            g["where"] = where
+            if meta.get("error"):
+                self.review(
+                    "sheet_error",
+                    g["id"],
+                    f"Could not read {where}",
+                    meta["error"],
+                    "Open the file, re-save it and add it again.",
+                )
+            if meta.get("uncached_formulas"):
+                self.review(
+                    "uncached_formulas",
+                    g["id"],
+                    f"Formulas without saved results in {where}",
+                    f"{meta['uncached_formulas']} formulas have no stored value, so those cells are empty.",
+                    "Open and save the workbook in Excel, then add it again.",
+                    meta["uncached_formulas"],
+                )
+            if meta.get("undecodable_rows"):
+                self.review(
+                    "encoding",
+                    g["id"],
+                    f"Unreadable characters in {where}",
+                    "Some bytes do not match the file's text encoding.",
+                    "Check the affected names.",
+                    meta["undecodable_rows"],
+                )
+            if meta.get("pages_without_tables"):
+                self.review(
+                    "pdf_pages",
+                    g["id"],
+                    f"Pages without tables in {where}",
+                    f"Pages {meta['pages_without_tables']} contain text but no ruled table, so nothing was "
+                    "extracted from them.",
+                    "Check whether those pages hold records.",
+                    len(meta["pages_without_tables"]),
+                )
+            if not g["nrows"]:
+                continue
+            if meta.get("header"):
+                w = len(meta["header"])
+                found = (
+                    [regions.Region(0, None, 1, g["nrows"], list(range(w)), regions.unique_names(meta["header"]))]
+                    if w
+                    else []
+                )
+                header_cells = None
+            else:
+                full = g["nrows"] <= regions.FULL_SCAN_ROWS
+                t = (
+                    pq.read_table(g["file"])
+                    if full
+                    else self.con.cursor()
+                    .sql(f"SELECT * FROM '{readers.sql_str(g['file'])}' ORDER BY _row LIMIT 300")
+                    .to_arrow_table()
+                )
+                data = (
+                    list(zip(*(t.column(i).to_pylist() for i in range(3, t.num_columns)))) if t.num_columns > 3 else []
+                )
+                src_no = t.column("_row").to_pylist()
+                last = self.con.execute(f"SELECT max(_row) FROM '{readers.sql_str(g['file'])}'").fetchone()[0]
+                rows = [list(r) for r in data]
+                found = regions.find(rows, src_no, meta, g["nrows"], last)
+                pos = {n: i for i, n in enumerate(src_no)}
+                header_cells = {r.idx: [rows[pos[r.header_row]][c] for c in r.cols] for r in found if r.header_row}
+            for r in found:
+                st = regions.row_status_sql(
+                    r, meta.get("sum_rows") or [], header_cells.get(r.idx) if header_cells else None
+                )
+                if meta.get("header"):
+                    st = "'record'"
+                self.parts.append(Part(f"{g['id']}_{r.idx}", g, src, r, st))
+            self.unplaced.append({"grid": g, "parts": [p for p in self.parts if p.grid is g]})
+
+    def body(self, p: Part, extra: str = "") -> str:
+        """Rows of one table, labelled."""
+        cols = ", ".join(f"c{c}" for c in p.region.cols)
+        nonempty = " OR ".join(f"c{c} IS NOT NULL" for c in p.region.cols)
+        multi = sum(1 for x in self.parts if x.grid is p.grid) > 1
+        side = f" AND ({nonempty})" if multi else ""
+        return (
+            f"(SELECT _row, _page, _parent, {cols}, {p.status_sql} AS _status "
+            f"FROM '{readers.sql_str(p.path)}' WHERE _row BETWEEN {p.region.first} AND {p.region.last}{side}{extra})"
+        )
+
+    # ---- 2. types ----------------------------------------------------------
+    def type_columns(self) -> None:
+        keep = []
+        for p in self.parts:
+            self.con.execute(f"CREATE OR REPLACE TEMP TABLE body AS FROM {self.body(p)}")
+            p.counts = dict(self.con.execute("SELECT _status, count(*) FROM body GROUP BY 1").fetchall())
+            self.con.execute("DELETE FROM body WHERE _status != 'record'")
+            p.kinds = [
+                decide(profile(self.con, "body", f"c{c}", p.counts.get("record", 0)), semantics.phrase(n))
+                for c, n in zip(p.region.cols, p.region.names)
+            ]
+            # Unnamed columns with nothing in them are layout, not data.
+            real = [
+                i
+                for i, (k, n) in enumerate(zip(p.kinds, p.region.names))
+                if not (k.kind == "empty" and n.startswith("column "))
+            ]
+            p.region.cols = [p.region.cols[i] for i in real]
+            p.region.names = [p.region.names[i] for i in real]
+            p.kinds = [p.kinds[i] for i in real]
+            if p.region.cols:
+                keep.append(p)
+        self.con.execute("DROP TABLE IF EXISTS body")
+        self.parts = keep
+        for u in self.unplaced:
+            u["parts"] = [p for p in u["parts"] if p in keep]
+
+    # ---- 3. layouts and datasets -------------------------------------------
+    def group(self) -> None:
+        fams: dict[str, list[Part]] = defaultdict(list)
+        for p in self.parts:
+            headerless = "no_header" in p.region.issues
+            sig = [semantics.phrase(n) for n in p.region.names]
+            p.family = h(
+                p.grid["sheet"] if p.grid["kind"] == "json" else "",
+                *sig,
+                *([k.kind for k in p.kinds] if headerless else []),
+                *([p.id] if headerless and len(sig) < 3 else []),
+            )
+            fams[p.family].append(p)
+        order = sorted(fams, key=lambda f: (-len(fams[f]), fams[f][0].grid["where"], f))
+        for f in order:
+            members = fams[f]
+            # Layout-wide types: an empty or odd month must not change what a column means.
+            kinds = []
+            for i in range(len(members[0].region.names)):
+                ks = [m.kinds[i] for m in members if m.kinds[i].kind != "empty"]
+                kinds.append(max(ks, key=lambda k: sum(x.kind == k.kind for x in ks)).kind if ks else "empty")
+            keys, how, conflicts = semantics.map_columns(members[0].region.names, kinds, self.dec["map_column"], f)
+            for m in members:
+                m.keys, m.how = keys, how
+            for c in conflicts:
+                self.review(
+                    "mapping_conflict",
+                    f"{f}|{c}",
+                    "Two readings of a column",
+                    c,
+                    "Kept under its own name. Map it if you know better.",
+                    len(members),
+                    {"example": members[0].grid["where"]},
+                )
+            if "no_header" in members[0].region.issues:
+                self.review(
+                    "no_header",
+                    f,
+                    f"No header row in {members[0].grid['where']}",
+                    "The first row looks like data, so columns were numbered.",
+                    "Name the columns.",
+                    sum(m.counts.get("record", 0) for m in members),
+                    {"columns": members[0].region.names},
+                )
+            self._date_order(f, members)
+
+        leader: dict[str, str] = {}
+        groups: dict[str, list[str]] = {}
+        decided = self.dec["merge_families"]
+        for f in order:
+            a = fams[f][0]
+            best: tuple[float, str, list[str]] = (0.0, "", [])
+            forced = None
+            for g in groups:
+                b = fams[g][0]
+                verdicts = [decided.get("|".join(sorted((f, x)))) for x in groups[g]]
+                if True in verdicts:
+                    forced = g
+                    break
+                if False in verdicts:
+                    continue
+                if a.grid["kind"] == b.grid["kind"] == "json" and a.grid["sheet"] != b.grid["sheet"]:
+                    continue  # nested JSON lists are different things even if fields look alike
+                if any("no_header" in x.region.issues for x in (a, b)):
+                    continue
+                s, shared = max(
+                    (semantics.similarity(a.kind_map, fams[x][0].kind_map) for x in groups[g]), key=lambda t: t[0]
+                )
+                if s > best[0]:
+                    best = (s, g, shared)
+            s, g, shared = best
+            if forced:
+                leader[f] = forced
+            elif s >= MERGE_AT and len(shared) >= min(3, len(a.keys)):
+                leader[f] = g
+            else:
+                leader[f] = f
+                if s >= SUGGEST_AT and len(shared) >= 2:
+                    pair = "|".join(sorted((f, g)))
+                    self.review(
+                        "group",
+                        pair,
+                        "Possibly the same kind of data",
+                        f"{a.grid['where']} and {fams[g][0].grid['where']} share {', '.join(shared)} "
+                        f"(similarity {s:.0%}, automatic merge needs {MERGE_AT:.0%}).",
+                        "Compare the two layouts before combining them.",
+                        sum(m.counts.get("record", 0) for m in fams[f]),
+                        {"a": a.region.names, "b": fams[g][0].region.names},
+                        [
+                            dict(label="Combine", kind="merge_families", key=pair, value=True),
+                            dict(label="Keep separate", kind="merge_families", key=pair, value=False),
+                        ],
+                    )
+            groups.setdefault(leader[f], []).append(f)
+        self.datasets: dict[str, list[Part]] = {}
+        reserved = {
+            r[0]
+            for r in self.con.execute(
+                "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved'"
+            ).fetchall()
+        }
+        for _lead, fs in groups.items():
+            parts = [p for f in fs for p in fams[f]]
+            hints = []
+            for p in parts:
+                if p.grid["kind"] == "json" and p.grid["sheet"]:
+                    hints.append(p.grid["sheet"].split(".")[-1])
+                else:
+                    full = Path(p.source["path"].split("!")[-1])
+                    options = [full.stem, p.grid["sheet"] or "", full.parent.name]
+                    hints.append(next((o for o in options if semantics.dataset_name([o], "")), ""))
+            name = semantics.slug(semantics.dataset_name(hints, "dataset"), "dataset")
+            if name in reserved:
+                name = f"{name}_data"
+            if name in ("organisations", "organisation_names"):
+                name = f"source_{name}"
+            base, i = name, 2
+            while name in self.datasets:
+                name, i = f"{base}_{i}", i + 1
+            self.datasets[name] = parts
+            for p in parts:
+                p.dataset = name
+        self._equivalents()
+
+    def _date_order(self, fam: str, members: list[Part]) -> None:
+        """01/02/2024 is unknowable alone; other files in the same layout usually settle it."""
+        for i, key in enumerate(members[0].keys):
+            amb = [m for m in members if m.kinds[i].fmt == "ambiguous"]
+            if not amb:
+                continue
+            known = {m.kinds[i].fmt for m in members} & {"dmy", "mdy"}
+            forced = self.dec["date_order"].get(f"{fam}|{key}") or self.dec["date_order"].get("*")
+            order = forced or (known.pop() if len(known) == 1 else None)
+            for m in amb:
+                if order in ("dmy", "mdy"):
+                    m.kinds[i] = Kind(m.kinds[i].kind, order)
+                    m.date_source[key] = "decision" if forced else "other files in this layout"
+            if not order:
+                n = sum(m.counts.get("record", 0) for m in amb)
+                self.review(
+                    "date_order",
+                    f"{fam}|{key}",
+                    f"Day or month first? ({key})",
+                    f"Every date in {amb[0].grid['where']} is valid both ways, so none were converted.",
+                    "Choose the order this publisher uses.",
+                    n,
+                    None,
+                    [
+                        dict(label="Day first", kind="date_order", key=f"{fam}|{key}", value="dmy"),
+                        dict(label="Month first", kind="date_order", key=f"{fam}|{key}", value="mdy"),
+                    ],
+                )
+
+    def _equivalents(self) -> None:
+        """Columns that fill the same role in different layouts are suggested, never merged silently."""
+        for ds, parts in self.datasets.items():
+            fams = {p.family: p for p in parts}
+            seen = set()
+            for role in ("date", "number", "reference"):
+                own = {
+                    f: [
+                        k
+                        for k, t in p.kind_map.items()
+                        if (semantics.REFERENCE.search(k) if role == "reference" else semantics._family(t) == role)
+                    ]
+                    for f, p in fams.items()
+                }
+                for fa, a in own.items():
+                    for fb, b in own.items():
+                        if fa < fb and len(a) == len(b) == 1 and a != b:
+                            x, y = sorted((a[0], b[0]))
+                            if (x, y) in seen:
+                                continue
+                            seen.add((x, y))
+                            opts = []
+                            for f, old, new in ((fa, a[0], b[0]), (fb, b[0], a[0])):
+                                p = fams[f]
+                                ph = semantics.phrase(p.region.names[p.keys.index(old)])
+                                opts.append(
+                                    dict(label=f"Treat {old} as {new}", kind="map_column", key=f"{f}|{ph}", value=new)
+                                )
+                            self.review(
+                                "equivalent",
+                                f"{ds}|{x}|{y}",
+                                f"Same meaning? {x} and {y}",
+                                f"Each is the only {role} column in its layout of {ds}. That suggests they "
+                                "match but does not prove it.",
+                                "Confirm if the publishers mean the same.",
+                                sum(p.counts.get("record", 0) for p in parts),
+                                None,
+                                opts,
+                            )
+
+    # ---- 4. load -----------------------------------------------------------
+    def load(self) -> None:
+        self.columns: dict[str, dict[str, str]] = {}
+        self.con.execute(
+            "CREATE TABLE _meta.cell_issues(dataset VARCHAR, row_id VARCHAR, col VARCHAR, "
+            "raw VARCHAR, expected VARCHAR)"
+        )
+        self.con.execute(
+            "CREATE TABLE _meta.rejected_rows(file VARCHAR, sheet VARCHAR, part VARCHAR, "
+            "source_row BIGINT, reason VARCHAR, content VARCHAR)"
+        )
+        by_grid = {(p.grid["id"]): p for p in self.parts}
+        for ds, parts in self.datasets.items():
+            keys = list(dict.fromkeys(k for p in parts for k in p.keys))
+            types = {}
+            for k in keys:
+                ks = [p.kinds[p.keys.index(k)] for p in parts if k in p.keys]
+                types[k] = combine(ks)
+                got = {x.kind for x in ks} - {"empty"}
+                if types[k] == "VARCHAR" and len(got) > 1 and not got <= {"text", "integer"}:
+                    self.review(
+                        "type_conflict",
+                        f"{ds}|{k}",
+                        f"Mixed types in {ds}.{k}",
+                        f"Different files hold {', '.join(sorted(got))} values, so it is stored as text.",
+                        "Check whether these are really the same column.",
+                        evidence=sorted(got),
+                    )
+            self.columns[ds] = types
+            cols = ", ".join(f"{q(k)} {t}" for k, t in types.items())
+            self.con.execute(
+                f"CREATE TABLE {q(ds)}(_id VARCHAR, _parent_id VARCHAR, _file VARCHAR, _sheet VARCHAR, "
+                f"_row BIGINT, _page INT, _part VARCHAR, _fp UBIGINT, {cols})"
+            )
+            for p in parts:
+                parent = by_grid.get(p.grid["parent"]) if p.grid["parent"] else None
+                pid = f"md5('{parent.id}:' || _parent)" if parent else "NULL"
+                exprs, vals = [], []
+                for k, t in types.items():
+                    if k in p.keys:
+                        i = p.keys.index(k)
+                        e = cast_sql(f"c{p.region.cols[i]}", p.kinds[i], t)
+                        exprs.append(f"{e} AS {q(k)}")
+                        vals.append(f"coalesce(c{p.region.cols[i]}, '')")
+                    else:
+                        exprs.append(f"NULL::{t} AS {q(k)}")
+                file, sheet = readers.sql_str(p.source["path"]), readers.sql_str(p.grid["sheet"] or "")
+                named = [f"{k_}:" for k_ in sorted(p.keys)]
+                fp = (
+                    "hash("
+                    + ", ".join(f"'{n}' || {vals[[k for k in types if k in p.keys].index(n[:-1])]}" for n in named)
+                    + ")"
+                )
+                self.con.execute(
+                    f"INSERT INTO {q(ds)} SELECT md5('{p.id}:' || _row), {pid}, '{file}', '{sheet}', _row, _page, "
+                    f"'{p.id}', {fp}, {', '.join(exprs)} FROM {self.body(p)} WHERE _status='record'"
+                )
+                self._cell_issues(ds, p, types)
+                bad = ", ".join(f"c{c}" for c in p.region.cols)
+                self.con.execute(
+                    f"INSERT INTO _meta.rejected_rows SELECT '{file}', '{sheet}', '{p.id}', _row, _status, "
+                    f"to_json([{bad}]) FROM {self.body(p)} WHERE _status NOT IN ('record','blank')"
+                )
+        self._outside()
+
+    def _cell_issues(self, ds: str, p: Part, types: dict[str, str]) -> None:
+        for k, c, kd in zip(p.keys, p.region.cols, p.kinds):
+            if types[k] == "VARCHAR" or kd.clean or kd.kind == "empty":
+                continue
+            self.con.execute(
+                f"INSERT INTO _meta.cell_issues SELECT '{ds}', md5('{p.id}:' || _row), '{k}', c{c}, '{types[k]}' "
+                f"FROM {self.body(p)} WHERE _status='record' AND NOT blank_typed(c{c}) "
+                f"AND {cast_sql(f'c{c}', kd, types[k])} IS NULL"
+            )
+
+    def _outside(self) -> None:
+        """Titles, notes and anything else in a grid that belongs to no table."""
+        for u in self.unplaced:
+            g, parts = u["grid"], u["parts"]
+            meta_header = bool(g["meta"].get("header"))
+            if meta_header:
+                continue
+            inside = " OR ".join(f"_row BETWEEN {p.region.first} AND {p.region.last}" for p in parts) or "false"
+            heads = [p.region.header_row for p in parts if p.region.header_row]
+            head = f"_row IN ({','.join(map(str, heads))})" if heads else "false"
+            cells = [f"c{i}" for i in range(g["ncols"])]
+            if not cells:
+                continue
+            src = self.ws.rows("SELECT path FROM sources WHERE sha=? AND status!='duplicate'", g["sha"])[0]["path"]
+            self.con.execute(
+                f"INSERT INTO _meta.rejected_rows SELECT '{readers.sql_str(src)}', "
+                f"'{readers.sql_str(g['sheet'] or '')}', NULL, _row, CASE WHEN {head} THEN 'header' "
+                f"ELSE 'outside_table' END, to_json([{', '.join(cells)}]) FROM '{readers.sql_str(g['file'])}' "
+                f"WHERE NOT ({inside}) AND coalesce({', '.join(cells)}) IS NOT NULL"
+            )
+            self._stray_cells(g, parts, src)
+
+    def _stray_cells(self, g: dict, parts: list[Part], path: str) -> None:
+        """Cells beside a table, in columns no table claims. Kept and flagged rather than dropped."""
+        stray = []
+        for i in range(g["ncols"]):
+            mine = (
+                " OR ".join(f"_row BETWEEN {p.region.first} AND {p.region.last}" for p in parts if i in p.region.cols)
+                or "false"
+            )
+            near = " OR ".join(f"_row BETWEEN {p.region.first} AND {p.region.last}" for p in parts) or "false"
+            if mine != near:
+                stray.append(f"CASE WHEN ({near}) AND NOT ({mine}) THEN c{i} END")
+        if not stray:
+            return
+        before = self.con.execute("SELECT count(*) FROM _meta.rejected_rows").fetchone()[0]
+        self.con.execute(
+            f"INSERT INTO _meta.rejected_rows SELECT '{readers.sql_str(path)}', "
+            f"'{readers.sql_str(g['sheet'] or '')}', NULL, _row, 'beside_table', to_json([{', '.join(stray)}]) "
+            f"FROM '{readers.sql_str(g['file'])}' WHERE coalesce({', '.join(stray)}) IS NOT NULL"
+        )
+        n = self.con.execute("SELECT count(*) FROM _meta.rejected_rows").fetchone()[0] - before
+        if n:
+            self.review(
+                "beside_table",
+                g["id"],
+                f"Cells beside a table in {g['where']}",
+                f"{n} rows have values in columns that belong to no detected table.",
+                "Open the source and check whether they matter.",
+                n,
+            )
+
+    # ---- 5. revisions ------------------------------------------------------
+    def hold_overlaps(self) -> None:
+        """Two files with mostly the same records would double-count, so the later one is held back."""
+        self.con.execute(
+            "CREATE TABLE _meta.held_rows(dataset VARCHAR, part VARCHAR, file VARCHAR, "
+            "same_as VARCHAR, row_id VARCHAR, source_row BIGINT)"
+        )
+        for ds, parts in self.datasets.items():
+            by = {p.id: p for p in parts if not p.grid["parent"]}
+            if len(by) < 2:
+                continue
+            pairs = self.con.execute(f"""
+                WITH f AS (SELECT DISTINCT _part, _fp FROM {q(ds)}),
+                     rare AS (SELECT _fp FROM f GROUP BY 1 HAVING count(*) BETWEEN 2 AND 20)
+                SELECT a._part, b._part, count(*) FROM f a JOIN f b USING(_fp) JOIN rare USING(_fp)
+                WHERE a._part < b._part GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2""").fetchall()
+            size = dict(self.con.execute(f"SELECT _part, count(DISTINCT _fp) FROM {q(ds)} GROUP BY 1").fetchall())
+            rank = {p.id: (p.source["id"], p.id) for p in parts}
+            for a, b, n in pairs:
+                if a not in by or b not in by or min(size[a], size[b]) < 5:
+                    continue
+                share = n / min(size[a], size[b])
+                if share < OVERLAP_AT:
+                    continue
+                old, new = sorted((a, b), key=lambda x: rank[x])
+                pair = f"{old}|{new}"
+                choice = self.dec["overlap"].get(pair)
+                if choice == "both":
+                    continue
+                if by[old].held or by[new].held:
+                    continue
+                drop, keep = (old, new) if choice == "newer" else (new, old)
+                by[drop].held = keep
+                names = {x: by[x].grid["where"].split("/")[-1] for x in (old, new)}
+                opts = [
+                    dict(label=f"Use {names[old]}", kind="overlap", key=pair, value="older"),
+                    dict(label=f"Use {names[new]}", kind="overlap", key=pair, value="newer"),
+                    dict(label="Load both", kind="overlap", key=pair, value="both"),
+                ]
+                if not choice:
+                    self.review(
+                        "overlap",
+                        pair,
+                        "Same records in two files",
+                        f"{share:.0%} of records in {by[new].grid['where']} also appear in "
+                        f"{by[old].grid['where']}. The second is held back so nothing is counted twice.",
+                        "Use whichever file is the corrected version.",
+                        size[drop],
+                        None,
+                        opts,
+                    )
+            held = [p for p in by.values() if p.held]
+            for p in held:
+                self.con.execute(
+                    f"INSERT INTO _meta.held_rows SELECT '{ds}', _part, _file, "
+                    f"'{readers.sql_str(by[p.held].grid['where'])}', _id, _row FROM {q(ds)} "
+                    f"WHERE _part='{p.id}'"
+                )
+                self.con.execute(f"DELETE FROM {q(ds)} WHERE _part='{p.id}'")
+        # Nested JSON rows follow their parent.
+        for _ in range(8):
+            moved = 0
+            for ds, parts in self.datasets.items():
+                if any(p.grid["parent"] for p in parts):
+                    w = "_parent_id IN (SELECT row_id FROM _meta.held_rows)"
+                    moved += self.con.execute(f"SELECT count(*) FROM {q(ds)} WHERE {w}").fetchone()[0]
+                    self.con.execute(
+                        f"INSERT INTO _meta.held_rows SELECT '{ds}', _part, _file, 'parent held', "
+                        f"_id, _row FROM {q(ds)} WHERE {w}"
+                    )
+                    self.con.execute(f"DELETE FROM {q(ds)} WHERE {w}")
+            if not moved:
+                break
+
+    def resolve(self) -> None:
+        entities.resolve(self)
+
+    def relate(self) -> None:
+        entities.relationships(self)
+
+    def check(self) -> None:
+        quality.check(self)
+
+    # ---- 9. accounting -----------------------------------------------------
+    def finish(self) -> None:
+        con = self.con
+        ledger, totals = [], defaultdict(int)
+        loaded = {}
+        for ds in self.datasets:
+            loaded.update(dict(con.execute(f"SELECT _part, count(*) FROM {q(ds)} GROUP BY 1").fetchall()))
+        held = dict(con.execute("SELECT part, count(*) FROM _meta.held_rows GROUP BY 1").fetchall())
+        for p in self.parts:
+            rec = p.counts.get("record", 0)
+            got = loaded.get(p.id, 0) + held.get(p.id, 0)
+            if rec != got:
+                raise AccountingError(f"{p.grid['where']}: {rec} records found but {got} accounted for")
+            totals["records"] += rec
+            totals["loaded"] += loaded.get(p.id, 0)
+            totals["held"] += held.get(p.id, 0)
+            ledger.append(
+                (
+                    p.id,
+                    p.source["path"],
+                    p.grid["sheet"],
+                    p.grid["kind"],
+                    p.dataset,
+                    p.family,
+                    p.region.header_row,
+                    p.region.first,
+                    p.region.last,
+                    rec,
+                    loaded.get(p.id, 0),
+                    held.get(p.id, 0),
+                    json.dumps(p.counts),
+                    " | ".join(p.region.context),
+                    p.grid["id"],
+                )
+            )
+        # Independent check against the raw grids: every non-empty source row is a record, kept elsewhere
+        # with a reason, or the build fails.
+        for u in self.unplaced:
+            g = u["grid"]
+            cells = [f"c{i}" for i in range(g["ncols"])]
+            if not cells:
+                continue
+            f = readers.sql_str(g["file"])
+            ids = ",".join(f"'{p.id}'" for p in u["parts"]) or "''"
+            tables = sorted({p.dataset for p in u["parts"]})
+            seen = " UNION ".join(
+                [f"SELECT _row FROM {q(t)} WHERE _part IN ({ids})" for t in tables]
+                + [
+                    f"SELECT source_row FROM _meta.held_rows WHERE part IN ({ids})",
+                    f"SELECT source_row FROM _meta.rejected_rows WHERE file='"
+                    f"{readers.sql_str(self._path(g))}' AND sheet='{readers.sql_str(g['sheet'] or '')}'",
+                ]
+            )
+            lost = con.execute(
+                f"SELECT count(*) FROM '{f}' WHERE coalesce({', '.join(cells)}) IS NOT NULL AND _row NOT IN ({seen})"
+            ).fetchone()[0]
+            if lost:
+                raise AccountingError(f"{g['where']}: {lost} source rows unaccounted for")
+            totals["source_rows"] += g["nrows"]
+
+        con.execute(
+            "CREATE TABLE _meta.parts(part VARCHAR, file VARCHAR, sheet VARCHAR, kind VARCHAR, dataset "
+            "VARCHAR, layout VARCHAR, header_row BIGINT, first_row BIGINT, last_row BIGINT, records BIGINT, "
+            "loaded BIGINT, held BIGINT, row_counts VARCHAR, context VARCHAR, grid VARCHAR)"
+        )
+        self.insert("_meta.parts", ledger)
+        con.execute(
+            "CREATE TABLE _meta.mappings(layout VARCHAR, dataset VARCHAR, source_column VARCHAR, "
+            "target_column VARCHAR, how VARCHAR, source_type VARCHAR, format VARCHAR, format_from VARCHAR, "
+            "grid_column INT, files BIGINT)"
+        )
+        fams: dict[str, list[Part]] = defaultdict(list)
+        for p in self.parts:
+            fams[p.family].append(p)
+        rows = []
+        for f, ps in fams.items():
+            for i, k in enumerate(ps[0].keys):
+                rows.append(
+                    (
+                        f,
+                        ps[0].dataset,
+                        ps[0].region.names[i],
+                        k,
+                        ps[0].how[i],
+                        ps[0].kinds[i].kind,
+                        ps[0].kinds[i].fmt,
+                        ps[0].date_source.get(k, ""),
+                        ps[0].region.cols[i],
+                        len(ps),
+                    )
+                )
+        self.insert("_meta.mappings", rows)
+        con.execute(
+            "CREATE TABLE _meta.files AS SELECT * FROM (VALUES (0,'','','',0)) t(id,path,status,reason,size) "
+            "WHERE false"
+        )
+        con.execute("ALTER TABLE _meta.files ALTER size TYPE BIGINT")
+        self.insert(
+            "_meta.files",
+            [
+                (s["id"], s["path"], s["status"], s["reason"], s["size"])
+                for s in self.ws.rows("SELECT * FROM sources ORDER BY id")
+            ],
+        )
+        for s in self.ws.rows("SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive')"):
+            self.review(
+                "file",
+                str(s["id"]),
+                f"Not loaded: {s['path']}",
+                s["reason"] or s["status"],
+                "Convert or replace the file if its contents matter.",
+                1,
+            )
+        con.execute(
+            "CREATE TABLE _meta.reviews(id VARCHAR, kind VARCHAR, key VARCHAR, title VARCHAR, why VARCHAR, "
+            "recommend VARCHAR, affected BIGINT, evidence VARCHAR, options VARCHAR)"
+        )
+        self.insert(
+            "_meta.reviews",
+            [
+                tuple(
+                    r[k] for k in ("id", "kind", "key", "title", "why", "recommend", "affected", "evidence", "options")
+                )
+                for r in sorted(self.reviews.values(), key=lambda r: (r["kind"], r["key"]))
+            ],
+        )
+        content = hashlib.sha256()
+        tables = [
+            t
+            for (t,) in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main' ORDER BY 1"
+            ).fetchall()
+        ]
+        sizes = {}
+        for t in tables:
+            n, x = con.execute(f"SELECT count(*), bit_xor(hash(t)) FROM {q(t)} t").fetchone()
+            sizes[t] = n
+            content.update(f"{t}:{n}:{x};".encode())
+        files = defaultdict(int)
+        for s in self.ws.rows("SELECT status FROM sources"):
+            files[s["status"]] += 1
+        self.summary = {
+            "files": dict(files),
+            "layouts": len(fams),
+            "tables": sizes,
+            "rows": dict(totals),
+            "reviews": len(self.reviews),
+            "content_hash": content.hexdigest()[:16],
+            "cell_issues": con.execute("SELECT count(*) FROM _meta.cell_issues").fetchone()[0],
+        }
+
+    def _path(self, g: dict) -> str:
+        return self.ws.rows("SELECT path FROM sources WHERE sha=? AND status!='duplicate'", g["sha"])[0]["path"]
+
+    def insert(self, table: str, rows: list[tuple]) -> None:
+        if not rows:
+            return
+        n = len(rows[0])
+        arrow = pa.table({f"a{i}": [r[i] for r in rows] for i in range(n)})  # noqa: F841
+        self.con.execute(f"INSERT INTO {table} SELECT * FROM arrow")
+
+
+def update(ws: Workspace, progress: Callable[[str], None] = lambda s: None) -> dict:
+    parse_pending(ws, progress)
+    return Builder(ws, progress).run()

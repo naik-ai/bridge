@@ -1,0 +1,311 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+import duckdb
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import Workbook, load_workbook
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "evals"))
+from corpus import make
+
+from peter_engine import build, export, query, semantics
+from peter_engine.api import create
+from peter_engine.store import Workspace
+
+
+@pytest.fixture(scope="module")
+def corpus(tmp_path_factory):
+    root = tmp_path_factory.mktemp("c")
+    key = make(root / "files")
+    ws = Workspace(root / "ws")
+    ws.add_path(root / "files")
+    build.update(ws)
+    return ws, key
+
+
+def quick(tmp_path: Path, files: dict[str, str | bytes]) -> tuple[Workspace, duckdb.DuckDBPyConnection]:
+    for n, b in files.items():
+        p = tmp_path / "in" / n
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b.encode() if isinstance(b, str) else b)
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    return ws, query.connect(ws)
+
+
+def only(con) -> str:
+    return con.execute("SELECT DISTINCT dataset FROM _meta.parts").fetchone()[0]
+
+
+def test_numbers_and_identifiers(tmp_path):
+    _, con = quick(tmp_path, {"a.csv": 'Account Code,Amount\n00123,"(1,234.50)"\n00456,£7.00\n00789,12.5-\n'})
+    assert con.execute(f"SELECT account_code, amount::DOUBLE FROM {only(con)} ORDER BY 1").fetchall() == [
+        ("00123", -1234.5),
+        ("00456", 7.0),
+        ("00789", -12.5),
+    ]
+
+
+def test_unconvertible_value_is_reported_not_lost(tmp_path):
+    rows = "".join(f"Shop {i},{i}.50\n" for i in range(20))
+    ws, con = quick(tmp_path, {"a.csv": "Name,Amount\n" + rows + "Shop X,see note\n"})
+    assert con.execute("SELECT raw FROM _meta.cell_issues").fetchall() == [("see note",)]
+    rid = con.execute(f"SELECT _id FROM {only(con)} WHERE name='Shop X'").fetchone()[0]
+    amount = next(v for v in query.trace(ws, con, only(con), rid)["values"] if v["column"] == "amount")
+    assert amount["invalid"] and amount["source_value"] == "see note" and amount["value"] is None
+
+
+def test_supplier_called_total_is_not_a_total(tmp_path):
+    _, con = quick(
+        tmp_path, {"a.csv": "Supplier,Date Paid,Amount\nTotal Gas & Power,13/01/2024,5\nB,14/01/2024,6\nTotal,,11\n"}
+    )
+    assert con.execute(f"SELECT count(*) FROM {only(con)}").fetchone() == (2,)
+    assert con.execute("SELECT count(*) FROM _meta.rejected_rows WHERE reason='total'").fetchone() == (1,)
+
+
+def test_ambiguous_dates_wait_for_a_decision_and_roll_back(tmp_path):
+    ws, con = quick(
+        tmp_path, {"a.csv": "Supplier,Payment Date,Amount\nA,01/02/2024,5\nB,03/04/2024,6\nC,05/06/2024,7\n"}
+    )
+    sql = "SELECT count(payment_date), min(payment_date)::VARCHAR FROM "
+    assert con.execute(sql + only(con)).fetchone()[0] == 0
+    opt = next(r for r in query.reviews(ws) if r["kind"] == "date_order")["options"][0]
+    con.close()
+    before = ws.latest_build()["summary"]["content_hash"]
+    d = ws.decide(opt["kind"], opt["key"], opt["value"])
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute(sql + only(con)).fetchone() == (3, "2024-02-01")
+    con.close()
+    ws.resolve(d, "revoke")
+    assert build.update(ws)["content_hash"] == before
+
+
+def test_similar_companies_are_not_merged(tmp_path):
+    ws, con = quick(
+        tmp_path,
+        {
+            "a.csv": "Supplier,Payment Date,Amount\n"
+            + "".join(
+                f"{n},{13 + i}/01/2024,{i}\n"
+                for i, n in enumerate(
+                    [
+                        "ABC Engineering Limited",
+                        "A.B.C. Engineering Ltd",
+                        "ABC Engineering Ltd - London",
+                        "ABC Engineering",
+                    ]
+                )
+            )
+        },
+    )
+    got = dict(con.execute("SELECT name, org_id FROM organisation_names").fetchall())
+    assert got["ABC Engineering Limited"] == got["A.B.C. Engineering Ltd"]
+    assert len(set(got.values())) == 3
+    asked = [r for r in query.reviews(ws) if r["kind"] == "org_match"]
+    assert asked
+    con.close()
+    for r in asked:
+        o = r["options"][0]
+        ws.decide(o["kind"], o["key"], o["value"])
+    build.update(ws)
+    con = query.connect(ws)
+    assert len(set(dict(con.execute("SELECT name, org_id FROM organisation_names").fetchall()).values())) == 1
+
+
+def test_two_tables_side_by_side_and_stacked(tmp_path):
+    wb = Workbook()
+    s = wb.active
+    for r in [
+        ["Name", "Qty", None, "City", "Population"],
+        ["a", 1, None, "x", 10],
+        ["b", 2, None, "y", 20],
+        [],
+        ["Code", "Rate", "Start"],
+        ["p", 0.5, "2024-01-01"],
+        ["q", 0.7, "2024-01-02"],
+    ]:
+        s.append(r)
+    f = tmp_path / "in" / "w.xlsx"
+    f.parent.mkdir()
+    wb.save(f)
+    _, con = quick(tmp_path, {})
+    got = {
+        tuple(r[0]): r[1]
+        for r in con.execute(
+            "SELECT list(target_column ORDER BY grid_column), any_value(p.records) FROM _meta.mappings m JOIN _meta.parts p "
+            "USING(layout) GROUP BY layout"
+        ).fetchall()
+    }
+    assert got == {("name", "qty"): 2, ("city", "population"): 2, ("code", "rate", "start"): 2}
+
+
+def test_stray_cells_are_kept_and_flagged(tmp_path):
+    ws, con = quick(tmp_path, {"a.csv": "Name,Amount,,\nA,5,,\nB,6,,remember this\n"})
+    kept = con.execute(
+        f"SELECT count(*) FROM {only(con)} WHERE CAST({only(con)} AS VARCHAR) LIKE '%remember this%'"
+    ).fetchone()[0]
+    aside = con.execute("SELECT count(*) FROM _meta.rejected_rows WHERE content LIKE '%remember this%'").fetchone()[0]
+    assert kept + aside == 1
+
+
+def test_unrelated_files_stay_apart(tmp_path):
+    _, con = quick(
+        tmp_path,
+        {
+            "sales.csv": "Order,Product,Units\nA1,Pen,3\nA2,Ink,4\n",
+            "readings.csv": "Sensor,Temperature,Taken\nS1,20.5,2024-01-01\nS2,21.5,2024-01-02\n",
+        },
+    )
+    assert con.execute("SELECT count(DISTINCT dataset) FROM _meta.parts").fetchone() == (2,)
+
+
+def test_zip_bomb_and_hostile_names(tmp_path):
+    f = tmp_path / "in" / "bomb.zip"
+    f.parent.mkdir()
+    with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("../../escape.csv", "a,b\n1,2\n")
+        z.writestr("big.csv", b"0" * 200_000_000)
+    ws = Workspace(tmp_path / "ws")
+    assert ws.add_path(f)["failed"] == 1
+    assert not (tmp_path / "escape.csv").exists()
+
+
+def test_every_status_is_visible(corpus):
+    ws, key = corpus
+    got = {r["path"].removeprefix("files/"): r["status"] for r in ws.rows("SELECT * FROM sources")}
+    assert "pending" not in got.values()
+    for f in ("misc/broken.xlsx", "misc/photo.png", "misc/empty.csv"):
+        assert got[f] == key["statuses"][f]
+
+
+def test_sql_is_sandboxed(corpus):
+    ws, _ = corpus
+    assert query.run_sql(ws, "SELECT 1")["rows"] == [[1]]
+    for bad in (
+        "DROP TABLE organisations",
+        "SELECT 1; SELECT 2",
+        "SELECT * FROM read_csv('/etc/passwd')",
+        "COPY organisations TO '/tmp/x.csv'",
+        "ATTACH '/tmp/x.db'",
+        "SET enable_external_access=true",
+        "SELECT * FROM '/etc/passwd'",
+    ):
+        with pytest.raises((ValueError, duckdb.Error)):
+            query.run_sql(ws, bad)
+
+
+def test_exports_are_complete_and_inert(tmp_path):
+    ws, con = quick(tmp_path, {"a.csv": "Name,Amount\n=1+1,5\nB,6\n"})
+    t = only(con)
+    con.close()
+    cells = [c for r in load_workbook(export.export(ws, "xlsx"))[t].iter_rows() for c in r]
+    assert next(c for c in cells if c.value == "=1+1").data_type == "s"
+    with zipfile.ZipFile(export.export(ws, "csv")) as z:
+        assert {f"{t}.csv", "DATA_DICTIONARY.md"} <= set(z.namelist())
+
+
+def test_api(corpus):
+    ws, _ = corpus
+    c = TestClient(create(ws.root))
+    assert c.get("/api/state").json()["summary"]["rows"]["records"]
+    g = c.get("/api/graph").json()
+    t = max((t for t in g["tables"] if not t["derived"]), key=lambda t: t["rows"])["name"]
+    p = c.post(
+        f"/api/tables/{t}",
+        json={
+            "limit": 5,
+            "sort": "amount",
+            "desc": True,
+            "filters": [{"column": "supplier_name", "op": "contains", "value": "gas"}],
+        },
+    ).json()
+    assert len(p["rows"]) == 5 and all("gas" in r["supplier_name"].lower() for r in p["rows"])
+    assert c.get(f"/api/trace/{t}/{p['rows'][0]['_id']}").json()["file"]
+    assert c.post(f"/api/tables/{t}", json={"sort": "x; DROP"}).status_code == 422
+    assert c.get("/api/state", headers={"host": "evil.example"}).status_code == 403
+    assert c.get("/api/state", headers={"origin": "https://evil.example"}).status_code == 403
+    up = c.post("/api/upload", files=[("files", ("../../x/new.csv", b"a,b\n1,2\n"))])
+    assert up.json()["new"] == 1
+
+
+def test_agent_can_only_propose(corpus):
+    from peter_engine.agent import tools
+
+    ws, _ = corpus
+    fn = {t.name: t for t in tools(ws)}
+    before = ws.active()
+    fn["propose_decision"].call({"kind": "date_order", "key": "*", "value_json": '"dmy"', "reason": "test"})
+    assert ws.active() == before
+    assert json.loads(fn["overview"].call({}))["tables"]
+
+
+def test_chat_runs_tools_and_reports_refusals(corpus, monkeypatch):
+    """Against a local stand-in for the Messages API, so this checks our loop, not Claude."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from peter_engine.agent import chat
+
+    ws, _ = corpus
+    seen, replies = [], []
+
+    class Stub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+            stop, content = replies.pop(0)
+            out = {"id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": content}
+            out |= {"stop_reason": stop, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            body = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    call = {"type": "tool_use", "id": "t1", "name": "run_sql", "input": {"sql": "SELECT count(*) AS n FROM payments"}}
+    replies += [("tool_use", [call]), ("end_turn", [{"type": "text", "text": "Done."}]), ("refusal", [])]
+    events = list(chat(ws, [{"role": "user", "content": "How many?"}]))
+    assert [e["type"] for e in events] == ["tool", "text", "done"]
+    assert '"rows": [[' in json.dumps(seen[1]["messages"][-1]["content"]).replace('\\"', '"')
+    assert "thread" not in seen[0] and seen[0]["fallbacks"] == "default"
+    assert [e["type"] for e in chat(ws, [{"role": "user", "content": "x"}])] == ["error", "done"]
+    server.shutdown()
+
+
+def test_header_phrases():
+    assert semantics.phrase("CompanyNumber") == "company number"
+    assert semantics.phrase("Amount (£)") == "amount"
+
+
+@pytest.mark.skipif("PETER_TEST_PG" not in os.environ, reason="set PETER_TEST_PG to a PostgreSQL DSN")
+def test_postgres(corpus):
+    import psycopg
+
+    ws, _ = corpus
+    with psycopg.connect(os.environ["PETER_TEST_PG"], autocommit=True) as pg:
+        pg.execute("DROP SCHEMA IF EXISTS peter_test CASCADE")
+        done = export.to_postgres(ws, os.environ["PETER_TEST_PG"], "peter_test")
+        assert done == ws.latest_build()["summary"]["tables"]
+        fks = pg.execute(
+            "SELECT count(*) FROM information_schema.table_constraints WHERE constraint_schema="
+            "'peter_test' AND constraint_type='FOREIGN KEY'"
+        ).fetchone()[0]
+        assert fks >= 8
+        with pytest.raises(ValueError):
+            export.to_postgres(ws, os.environ["PETER_TEST_PG"], "peter_test")

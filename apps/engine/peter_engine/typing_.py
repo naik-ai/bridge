@@ -1,0 +1,182 @@
+"""Column typing. Conversion rules are SQL so that they run over millions of rows inside DuckDB."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+NULLS = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan')"
+NULLS_TYPED = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan', 'na', 'none', 'nil', 'tbc')"
+ISO = [
+    "%Y-%m-%d",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%SZ",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y-%m-%dT%H:%M:%S.%fZ",
+    "%Y/%m/%d",
+]
+NAMED = ["%d-%b-%y", "%d-%b-%Y", "%d %b %y", "%d %b %Y", "%d %B %Y", "%d-%B-%Y", "%b %d, %Y", "%B %d, %Y"]
+DMY = [f"%d{s}%m{s}{y}{t}" for s in "/-." for y in ("%y", "%Y") for t in ("", " %H:%M", " %H:%M:%S")]
+MDY = [f"%m{s}%d{s}{y}{t}" for s in "/-." for y in ("%y", "%Y") for t in ("", " %H:%M", " %H:%M:%S")]
+SLASHED = r"^\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}( .*)?$"
+
+
+@dataclass
+class Kind:
+    kind: str  # integer decimal double date timestamp boolean text empty
+    fmt: str = ""  # dot|comma for numbers, dmy|mdy|iso|ambiguous for dates
+    scale: int = 0
+    clean: bool = False  # every value is known to convert
+
+    @property
+    def sql_type(self) -> str:
+        return {
+            "integer": "BIGINT",
+            "decimal": "DECIMAL(24,4)",
+            "double": "DOUBLE",
+            "date": "DATE",
+            "timestamp": "TIMESTAMP",
+            "boolean": "BOOLEAN",
+        }.get(self.kind, "VARCHAR")
+
+
+def _fmts(f: list[str]) -> str:
+    return "[" + ",".join(f"'{x}'" for x in f) + "]"
+
+
+MACROS = [
+    # £1,234.50  (1,234.50)  1234.50-  1.234,50
+    r"""CREATE OR REPLACE TEMP MACRO num_core(x) AS
+        regexp_replace(regexp_replace(trim(x), '(GBP|USD|EUR|[£$€₹¥\s])', '', 'g'), '^\((.*)\)$|^(.*)-$', '-\1\2')""",
+    r"""CREATE OR REPLACE TEMP MACRO num_dot(x) AS CASE
+        WHEN regexp_full_match(num_core(x), '[+-]?(\d{1,3}(,\d{3})+|\d+)?(\.\d+)?([eE][+-]?\d+)?')
+             AND regexp_matches(num_core(x), '\d')
+        THEN replace(num_core(x), ',', '') END""",
+    r"""CREATE OR REPLACE TEMP MACRO num_comma(x) AS CASE
+        WHEN regexp_full_match(num_core(x), '[+-]?(\d{1,3}(\.\d{3})+|\d+)(,\d+)?')
+        THEN replace(replace(num_core(x), '.', ''), ',', '.') END""",
+    f"CREATE OR REPLACE TEMP MACRO d_iso(x) AS coalesce(try_strptime(trim(x), {_fmts(ISO + NAMED)}), "
+    r"CASE WHEN regexp_full_match(trim(x), '\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?[+-]\d\d:?\d\d') "
+    "THEN try_cast(trim(x) AS TIMESTAMP) END)",  # offsets are converted to UTC
+    f"CREATE OR REPLACE TEMP MACRO d_dmy(x) AS coalesce(try_strptime(trim(x), {_fmts(DMY)}), d_iso(x))",
+    f"CREATE OR REPLACE TEMP MACRO d_mdy(x) AS coalesce(try_strptime(trim(x), {_fmts(MDY)}), d_iso(x))",
+    f"CREATE OR REPLACE TEMP MACRO blank(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS})",
+    f"CREATE OR REPLACE TEMP MACRO blank_typed(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS_TYPED})",
+]
+ID_NAME = re.compile(r"\b(id|no|number|code|ref|reference|crn|postcode|zip|phone|telephone|sku|account|tailnum)\b")
+
+
+METRICS = {
+    "n": "NOT blank_typed(v)",
+    "bool": "lower(trim(v)) IN ('true','false','yes','no','y','n')",
+    "lead0": r"regexp_matches(trim(v), '^0\d')",
+    "big": r"length(regexp_replace(v, '\D', '', 'g')) > 18",
+    "money": r"regexp_matches(v, '[£$€₹¥]|\d,\d{3}|^\(.*\)$')",
+}
+NUMBER_METRICS = {
+    "dot": "NOT blank_typed(v) AND num_dot(v) IS NOT NULL",
+    "comma": "NOT blank_typed(v) AND num_comma(v) IS NOT NULL",
+    "frac": "NOT blank_typed(v) AND regexp_matches(num_dot(v), '[.eE]')",
+    "exp": "regexp_matches(num_dot(v), '[eE]')",
+}
+DATE_METRICS = {
+    "dmy": "NOT blank_typed(v) AND d_dmy(v) IS NOT NULL",
+    "mdy": "NOT blank_typed(v) AND d_mdy(v) IS NOT NULL",
+    "slashed": f"regexp_matches(trim(v), '{SLASHED}')",
+    "timed": "d_dmy(v)::TIME != TIME '00:00:00' OR d_mdy(v)::TIME != TIME '00:00:00'",
+}
+SAMPLE = 3000
+
+
+def profile(con, table: str, col: str, rows: int) -> dict:
+    """Count how values convert. Large columns are screened on an even sample, and only the conversions
+    that could apply are then run in full, over distinct values."""
+    groups = [NUMBER_METRICS, DATE_METRICS]
+    if rows > 2 * SAMPLE:
+        s = _count(con, f"SELECT {col} AS v, 1 AS n FROM {table} WHERE _row % {rows // SAMPLE} = 0", groups)
+        if s["n"]:
+            groups = [
+                g
+                for g, hits in ((NUMBER_METRICS, max(s["dot"], s["comma"])), (DATE_METRICS, max(s["dmy"], s["mdy"])))
+                if hits >= 0.5 * s["n"]
+            ]
+            if not groups and s["bool"] < s["n"]:
+                return s
+    return _count(con, f"SELECT {col} AS v, count(*) AS n FROM {table} GROUP BY 1", groups)
+
+
+def _count(con, source: str, groups: list[dict]) -> dict:
+    out = dict.fromkeys([*METRICS, *NUMBER_METRICS, *DATE_METRICS, "scale"], 0)
+    want = dict(METRICS)
+    for g in groups:
+        want |= g
+    sel = [f"coalesce(sum(n) FILTER ({e}), 0)::BIGINT AS {k}" for k, e in want.items()]
+    if NUMBER_METRICS in groups:
+        sel.append(r"coalesce(max(length(regexp_extract(num_dot(v), '\.(\d+)$', 1))), 0) AS scale")
+        want["scale"] = ""
+    out |= dict(zip(want, con.execute(f"SELECT {', '.join(sel)} FROM ({source})").fetchone()))
+    return out
+
+
+THRESHOLD = 0.9
+
+
+def decide(p: dict, header: str) -> Kind:
+    n = p["n"]
+    if not n:
+        return Kind("empty")
+    if max(p["dmy"], p["mdy"]) >= THRESHOLD * n:
+        kind = "timestamp" if p["timed"] else "date"
+        if not p["slashed"]:
+            return Kind(kind, "iso", clean=p["dmy"] == n)
+        if p["dmy"] == p["mdy"]:
+            return Kind(kind, "ambiguous")
+        return Kind(kind, "dmy" if p["dmy"] > p["mdy"] else "mdy", clean=max(p["dmy"], p["mdy"]) == n)
+    if p["bool"] == n:
+        return Kind("boolean", clean=True)
+    # Identifiers are text even when every value is a digit: 00123 is not 123.
+    if p["lead0"] or p["big"] or (ID_NAME.search(header) and not p["frac"] and not p["money"] and p["dot"] < n):
+        return Kind("text")
+    if p["dot"] >= THRESHOLD * n and p["dot"] >= p["comma"]:
+        if not p["frac"] and not p["money"]:
+            return Kind("integer", "dot", clean=p["dot"] == n)
+        return Kind("decimal" if p["scale"] <= 4 and not p["exp"] else "double", "dot", p["scale"], p["dot"] == n)
+    if p["comma"] >= THRESHOLD * n:
+        return Kind("decimal", "comma", 2)
+    return Kind("text")
+
+
+def cast_sql(c: str, k: Kind, target: str) -> str:
+    """Raw text column -> target SQL type, NULL when the value does not convert."""
+    if target == "VARCHAR":
+        return f"CASE WHEN blank({c}) THEN NULL ELSE regexp_replace(trim({c}), '\\s+', ' ', 'g') END"
+    if target in ("BIGINT", "DECIMAL(24,4)", "DOUBLE"):
+        num = f"num_{'comma' if k.fmt == 'comma' else 'dot'}({c})"
+        src = num if target != "BIGINT" else f"CASE WHEN NOT regexp_matches({num}, '[.eE]') THEN {num} END"
+        return f"try_cast({src} AS {target})"
+    if target in ("DATE", "TIMESTAMP"):
+        if k.fmt == "ambiguous":
+            return f"d_iso({c})::{target}"
+        return f"{ {'mdy': 'd_mdy', 'dmy': 'd_dmy'}.get(k.fmt, 'd_iso') }({c})::{target}".replace(" ", "")
+    if target == "BOOLEAN":
+        return (
+            f"CASE WHEN lower(trim({c})) IN ('true','yes','y') THEN true "
+            f"WHEN lower(trim({c})) IN ('false','no','n') THEN false END"
+        )
+    raise ValueError(target)
+
+
+def combine(kinds: list[Kind]) -> str:
+    """One SQL type for a column fed by several layouts."""
+    k = {x.kind for x in kinds} - {"empty"}
+    if not k:
+        return "VARCHAR"
+    if len(k) == 1:
+        return next(x for x in kinds if x.kind != "empty").sql_type
+    if k <= {"integer", "decimal", "double"}:
+        return "DOUBLE" if "double" in k else "DECIMAL(24,4)"
+    if k <= {"date", "timestamp"}:
+        return "TIMESTAMP"
+    return "VARCHAR"

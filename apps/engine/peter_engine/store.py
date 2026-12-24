@@ -1,0 +1,205 @@
+"""Workspace: immutable raw files, parsed grids and an append-only decision log.
+
+A build is a pure function of (raw files, active decisions), so revoking a decision and
+rebuilding is a complete rollback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import sqlite3
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sources(
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha TEXT, size INTEGER, ext TEXT,
+  status TEXT NOT NULL, reason TEXT, added_at TEXT NOT NULL, UNIQUE(path, sha));
+CREATE TABLE IF NOT EXISTS grids(
+  id TEXT PRIMARY KEY, sha TEXT NOT NULL, idx INTEGER NOT NULL, sheet TEXT, kind TEXT,
+  parent TEXT, nrows INTEGER, ncols INTEGER, meta TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS decisions(
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+  status TEXT NOT NULL, author TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL, closed_at TEXT);
+CREATE TABLE IF NOT EXISTS builds(
+  id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, file TEXT NOT NULL, summary TEXT NOT NULL);
+"""
+DECISION_KINDS = {"map_column", "merge_families", "date_order", "org_match", "org_split", "overlap"}
+MAX_ARCHIVE_DEPTH = 4
+MAX_ARCHIVE_BYTES = 20 * 1024**3
+MAX_ARCHIVE_RATIO = 200
+SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+class Workspace:
+    def __init__(self, root: str | Path):
+        self.root = Path(root).resolve()
+        for d in ("raw", "grids", "builds", "exports", "tmp"):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        with self.db() as c:
+            c.executescript(SCHEMA)
+
+    @contextmanager
+    def db(self) -> Iterator[sqlite3.Connection]:
+        c = sqlite3.connect(self.root / "catalog.sqlite", timeout=30)
+        c.row_factory = sqlite3.Row
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
+
+    def rows(self, sql: str, *args: Any) -> list[dict]:
+        with self.db() as c:
+            return [dict(r) for r in c.execute(sql, args)]
+
+    # ---- files -------------------------------------------------------------
+    def blob(self, sha: str) -> Path:
+        return self.root / "raw" / sha[:2] / sha
+
+    def add_path(self, path: str | Path) -> dict[str, int]:
+        """Register a file or folder. Every file gets a row, including ones we cannot read."""
+        path = Path(path).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(path)
+        counts = {"new": 0, "duplicate": 0, "already_known": 0, "failed": 0}
+        files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
+        for f in files:
+            if f.name in SKIP_NAMES or f.is_relative_to(self.root):
+                continue
+            name = f.name if path.is_file() else f"{path.name}/{f.relative_to(path).as_posix()}"
+            self._add(f, name, counts, 0)
+        return counts
+
+    def _record(self, path: str, sha: str | None, size: int, ext: str, status: str, reason: str | None) -> None:
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO sources(path,sha,size,ext,status,reason,added_at) VALUES(?,?,?,?,?,?,?)",
+                (path, sha, size, ext, status, reason, now()),
+            )
+
+    def _add(self, f: Path, name: str, counts: dict[str, int], depth: int) -> None:
+        ext = PurePosixPath(name).suffix.lower().lstrip(".")
+        try:
+            sha, size = sha256(f), f.stat().st_size
+        except OSError as e:
+            self._record(name, None, 0, ext, "failed", f"Could not read file: {e}")
+            counts["failed"] += 1
+            return
+        if self.rows("SELECT 1 FROM sources WHERE path=? AND sha=?", name, sha):
+            counts["already_known"] += 1
+            return
+        twin = self.rows("SELECT path FROM sources WHERE sha=? AND status!='duplicate' LIMIT 1", sha)
+        dest = self.blob(sha)
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(".part")
+            shutil.copyfile(f, tmp)
+            tmp.replace(dest)
+        if twin:
+            self._record(name, sha, size, ext, "duplicate", f"Identical to {twin[0]['path']}")
+            counts["duplicate"] += 1
+            return
+        if ext == "zip":
+            self._record(name, sha, size, ext, "archive", None)
+            self._unzip(dest, name, counts, depth + 1)
+            return
+        self._record(name, sha, size, ext, "pending", None)
+        counts["new"] += 1
+
+    def _unzip(self, f: Path, name: str, counts: dict[str, int], depth: int) -> None:
+        def fail(reason: str, member: str = "") -> None:
+            counts["failed"] += 1
+            self._record(f"{name}!{member}" if member else f"{name}!", None, 0, "", "failed", reason)
+
+        if depth > MAX_ARCHIVE_DEPTH:
+            return fail(f"Archive nested deeper than {MAX_ARCHIVE_DEPTH} levels")
+        try:
+            with zipfile.ZipFile(f) as z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+                total = sum(i.file_size for i in infos)
+                if total > MAX_ARCHIVE_BYTES or total > max(f.stat().st_size, 1) * MAX_ARCHIVE_RATIO + 10**8:
+                    return fail("Archive expands to a suspicious size; not extracted")
+                for i in infos:
+                    base = PurePosixPath(i.filename).name
+                    if base in SKIP_NAMES or i.filename.startswith("__MACOSX/"):
+                        continue
+                    tmp = self.root / "tmp" / hashlib.sha256(f"{name}!{i.filename}".encode()).hexdigest()
+                    try:
+                        # Member names are only ever used as labels, never as paths on disk.
+                        with z.open(i) as src, tmp.open("wb") as out:
+                            shutil.copyfileobj(src, out)
+                        self._add(tmp, f"{name}!{i.filename}", counts, depth)
+                    except (RuntimeError, zipfile.BadZipFile, NotImplementedError, OSError) as e:
+                        fail(f"Could not extract: {e}", i.filename)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+        except zipfile.BadZipFile as e:
+            fail(f"Corrupt archive: {e}")
+
+    # ---- decisions ---------------------------------------------------------
+    def decide(
+        self, kind: str, key: str, value: Any, author: str = "user", note: str = "", status: str = "active"
+    ) -> int:
+        if kind not in DECISION_KINDS:
+            raise ValueError(f"Unknown decision kind: {kind}")
+        if status not in ("active", "proposed"):
+            raise ValueError(f"Bad status: {status}")
+        with self.db() as c:
+            if status == "active":
+                c.execute(
+                    "UPDATE decisions SET status='superseded', closed_at=? WHERE kind=? AND key=? AND status='active'",
+                    (now(), kind, key),
+                )
+            cur = c.execute(
+                "INSERT INTO decisions(kind,key,value,status,author,note,created_at) VALUES(?,?,?,?,?,?,?)",
+                (kind, key, json.dumps(value), status, author, note, now()),
+            )
+            return int(cur.lastrowid)
+
+    def resolve(self, decision_id: int, action: str) -> None:
+        """approve/reject a proposal, or revoke an active decision."""
+        row = self.rows("SELECT * FROM decisions WHERE id=?", decision_id)
+        if not row:
+            raise KeyError(decision_id)
+        want = {"approve": "proposed", "reject": "proposed", "revoke": "active"}.get(action)
+        if want is None or row[0]["status"] != want:
+            raise ValueError(f"Cannot {action} a decision that is {row[0]['status']}")
+        to = {"approve": "active", "reject": "rejected", "revoke": "revoked"}[action]
+        with self.db() as c:
+            if to == "active":
+                c.execute(
+                    "UPDATE decisions SET status='superseded', closed_at=? WHERE kind=? AND key=? AND status='active'",
+                    (now(), row[0]["kind"], row[0]["key"]),
+                )
+            c.execute(
+                "UPDATE decisions SET status=?, closed_at=? WHERE id=?",
+                (to, None if to == "active" else now(), decision_id),
+            )
+
+    def active(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {k: {} for k in DECISION_KINDS}
+        for r in self.rows("SELECT kind,key,value FROM decisions WHERE status='active' ORDER BY id"):
+            out[r["kind"]][r["key"]] = json.loads(r["value"])
+        return out
+
+    def latest_build(self) -> dict | None:
+        r = self.rows("SELECT * FROM builds ORDER BY id DESC LIMIT 1")
+        if not r:
+            return None
+        return {**r[0], "summary": json.loads(r[0]["summary"]), "path": self.root / "builds" / r[0]["file"]}

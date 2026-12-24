@@ -1,0 +1,400 @@
+"""Turn any supported file into raw text grids. No typing or cleaning happens here."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import re
+import zipfile
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from xml.etree import ElementTree as ET
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+csv.field_size_limit(2**30)
+DELIMITERS = [",", "\t", ";", "|"]
+LARGE_CSV = 50 * 1024**2
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+
+class Unreadable(Exception):
+    """The file is understood to be unprocessable; the message is shown to the user."""
+
+    def __init__(self, message: str, status: str = "failed"):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class Grid:
+    sheet: str
+    kind: str
+    rows: list[list[str | None]] | None = None  # raw text cells
+    row_no: list[int] | None = None  # position in the source, 1-based
+    page: list[int] | None = None  # PDF page
+    parent_row: list[int] | None = None  # row in the parent JSON grid
+    parent: int | None = None  # index of the parent grid
+    header: list[str] | None = None  # known field names (JSON, Parquet)
+    parquet_sql: str | None = None  # large files stream straight to parquet
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def text(v: Any) -> str | None:
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
+    if isinstance(v, dt.datetime):
+        return v.date().isoformat() if v.time() == dt.time() else v.isoformat(sep=" ")
+    if isinstance(v, (dt.date, dt.time)):
+        return v.isoformat()
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    s = str(v)
+    return s if s.strip() else None
+
+
+# ---- delimited text --------------------------------------------------------
+def detect_encoding(path: Path) -> str:
+    with path.open("rb") as f:
+        head = f.read(4)
+        if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return "utf-16"
+        f.seek(0)
+        import codecs
+
+        dec = codecs.getincrementaldecoder("utf-8")()
+        try:
+            while chunk := f.read(2**20):
+                dec.decode(chunk)
+            dec.decode(b"", True)
+            return "utf-8-sig"
+        except UnicodeDecodeError:
+            return "cp1252"
+
+
+def detect_delimiter(sample: list[str], ext: str) -> str | None:
+    best, best_score = None, 0.0
+    for d in DELIMITERS:
+        widths = [len(r) for r in csv.reader(sample, delimiter=d) if any(c.strip() for c in r)]
+        if not widths:
+            continue
+        width, n = Counter(w for w in widths).most_common(1)[0]
+        score = (n / len(widths)) * width if width > 1 else 0
+        if ext == "tsv" and d == "\t":
+            score *= 2
+        if score > best_score:
+            best, best_score = d, score
+    return best
+
+
+def read_delimited(path: Path, ext: str) -> list[Grid]:
+    enc = detect_encoding(path)
+    with path.open(encoding=enc, errors="replace", newline="") as f:
+        sample = [line for _, line in zip(range(300), f)]
+    if not "".join(sample).strip():
+        raise Unreadable("File is empty", "empty")
+    delim = detect_delimiter(sample, ext)
+    if delim is None:
+        if ext == "txt":
+            raise Unreadable("Free text with no table structure", "unsupported")
+        delim = ","
+    meta = {"encoding": enc, "delimiter": delim}
+    if path.stat().st_size > LARGE_CSV and enc == "utf-8-sig":
+        width = max(len(r) for r in csv.reader(sample, delimiter=delim))
+        cols = ", ".join(f"'c{i}': 'VARCHAR'" for i in range(width))
+        sql = (
+            f"SELECT row_number() OVER () AS _row, NULL::INT AS _page, NULL::BIGINT AS _parent, * "
+            f"FROM read_csv('{sql_str(path)}', columns={{{cols}}}, auto_detect=false, header=false, "
+            f"delim='{delim}', quote='\"', escape='\"')"
+        )
+        return [Grid("", "csv", parquet_sql=sql, meta={**meta, "width": width, "fallback": True})]
+    return [_python_csv(path, enc, delim, meta)]
+
+
+def _python_csv(path: Path, enc: str, delim: str, meta: dict) -> Grid:
+    rows, nos, bad = [], [], 0
+    with path.open(encoding=enc, errors="replace", newline="") as f:
+        for i, r in enumerate(csv.reader((ln.replace("\0", "") for ln in f), delimiter=delim), 1):
+            bad += any("\ufffd" in c for c in r)
+            rows.append([text(c) for c in r])
+            nos.append(i)
+    if bad:
+        meta = {**meta, "undecodable_rows": bad}
+    return Grid("", "csv", rows, nos, meta=meta)
+
+
+# ---- spreadsheets ----------------------------------------------------------
+def _xlsx_facts(path: Path) -> tuple[dict[str, dict], dict]:
+    """Facts the value reader drops: formulas, hidden rows, macros, external links."""
+    sheets: dict[str, dict] = {}
+    book: dict[str, Any] = {}
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        book["macros"] = any(n.endswith("vbaProject.bin") for n in names)
+        book["external_links"] = sum(bool(re.match(r"xl/externalLinks/[^/]+\.xml$", n)) for n in names)
+        if "xl/workbook.xml" not in names or sum(i.file_size for i in z.infolist()) > 300 * 1024**2:
+            return sheets, book
+        rels = {r.get("Id"): r.get("Target", "") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+        for s in ET.fromstring(z.read("xl/workbook.xml")).iterfind(".//m:sheet", NS):
+            target = rels.get(s.get(RID), "").lstrip("/")
+            target = target if target.startswith("xl/") else f"xl/{target}"
+            facts = {"formulas": 0, "uncached_formulas": 0, "hidden_rows": [], "sum_rows": []}
+            sheets[s.get("name", "")] = facts
+            if target not in names:
+                continue
+            with z.open(target) as f:
+                for _, el in ET.iterparse(f):
+                    if el.tag != f"{{{NS['m']}}}row":
+                        continue
+                    r = int(el.get("r") or 0)
+                    if el.get("hidden") in ("1", "true"):
+                        facts["hidden_rows"].append(r)
+                    for c in el:
+                        fx = c.find("m:f", NS)
+                        if fx is None:
+                            continue
+                        facts["formulas"] += 1
+                        v = c.find("m:v", NS)
+                        if v is None or v.text is None:
+                            facts["uncached_formulas"] += 1
+                        if re.match(r"\s*(SUM|SUBTOTAL)\(", fx.text or "", re.I) and re.search(
+                            r"[A-Z]+\$?\d+:\$?[A-Z]+\$?(\d+)", fx.text or ""
+                        ):
+                            a, b = re.search(r"[A-Z]+\$?(\d+):\$?[A-Z]+\$?(\d+)", fx.text).groups()
+                            if a != b:  # a vertical sum, i.e. a total row rather than a row-wise sum
+                                facts["sum_rows"].append(r)
+                    el.clear()
+            facts["sum_rows"] = sorted(set(facts["sum_rows"]))
+    return sheets, book
+
+
+def read_excel(path: Path, ext: str) -> list[Grid]:
+    from python_calamine import CalamineError, CalamineWorkbook
+
+    try:
+        wb = CalamineWorkbook.from_path(str(path))
+    except (CalamineError, OSError, ValueError) as e:
+        raise Unreadable(f"Workbook could not be opened: {e}") from e
+    facts, book = ({}, {})
+    if zipfile.is_zipfile(path) and ext != "xlsb":
+        try:
+            facts, book = _xlsx_facts(path)
+        except (ET.ParseError, KeyError, zipfile.BadZipFile) as e:
+            book = {"facts_error": str(e)}
+    out = []
+    for m in wb.sheets_metadata:
+        meta = {**book, **facts.get(m.name, {}), "visible": "Visible" in str(m.visible)}
+        if "Work" not in str(m.typ):
+            out.append(Grid(m.name, "excel", [], [], meta={**meta, "skipped": f"{m.typ} has no cells"}))
+            continue
+        try:
+            sh = wb.get_sheet_by_name(m.name)
+            data = sh.to_python(skip_empty_area=False)
+        except Exception as e:  # calamine raises several types on damaged sheets
+            out.append(Grid(m.name, "excel", [], [], meta={**meta, "error": str(e)}))
+            continue
+        rows = [[text(c) for c in r] for r in data]
+        merged = [[*a, *b] for a, b in (sh.merged_cell_ranges or [])]
+        meta["merged"] = [x for x in merged if x[1] != x[3] and x[0] < 50]
+        out.append(Grid(m.name, "excel", rows, list(range(1, len(rows) + 1)), meta=meta))
+    return out
+
+
+# ---- JSON ------------------------------------------------------------------
+def _is_records(v: Any) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(x, dict) for x in v)
+
+
+def read_json(path: Path, ext: str) -> list[Grid]:
+    enc = detect_encoding(path)
+    try:
+        with path.open(encoding=enc) as f:
+            if ext in ("jsonl", "ndjson"):
+                doc: Any = [json.loads(ln) for ln in f if ln.strip()]
+            else:
+                doc = json.load(f)
+    except (json.JSONDecodeError, RecursionError) as e:
+        raise Unreadable(f"Invalid JSON: {e}") from e
+    order: list[str] = []
+    recs: dict[str, list[tuple[int | None, dict]]] = {}
+    parents: dict[str, str | None] = {}
+
+    def add(name: str, parent: str | None, parent_row: int | None, obj: dict) -> None:
+        if name not in recs:
+            recs[name] = []
+            order.append(name)
+            parents[name] = parent
+        flat: dict[str, Any] = {}
+        recs[name].append((parent_row, flat))
+        me = len(recs[name])
+
+        def walk(o: dict, prefix: str) -> None:
+            for k, v in o.items():
+                key = f"{prefix}{k}"
+                if isinstance(v, dict) and v:
+                    walk(v, key + ".")
+                elif _is_records(v):
+                    for item in v:
+                        add(f"{name}.{key}" if name else key, name, me, item)
+                else:
+                    flat[key] = v
+
+        walk(obj, "")
+
+    if _is_records(doc):
+        for d in doc:
+            add("", None, None, d)
+    elif isinstance(doc, dict):
+        add("", None, None, doc)
+    elif isinstance(doc, list) and doc and all(isinstance(x, list) for x in doc):
+        rows = [[text(c) for c in r] for r in doc]
+        return [Grid("", "json", rows, list(range(1, len(rows) + 1)))]
+    else:
+        raise Unreadable("JSON does not contain records", "unsupported")
+    out = []
+    for name in order:
+        keys = list(dict.fromkeys(k for _, o in recs[name] for k in o))
+        rows = [[text(o.get(k)) for k in keys] for _, o in recs[name]]
+        p = parents[name]
+        out.append(
+            Grid(
+                name,
+                "json",
+                rows,
+                list(range(1, len(rows) + 1)),
+                header=keys,
+                parent=None if p is None else order.index(p),
+                parent_row=None if p is None else [r for r, _ in recs[name]],
+            )
+        )
+    return out
+
+
+# ---- PDF -------------------------------------------------------------------
+def read_pdf(path: Path, ext: str) -> list[Grid]:
+    import pdfplumber
+
+    grids: list[Grid] = []
+    chars, npages, no_table = 0, 0, []
+    try:
+        with pdfplumber.open(path) as pdf:
+            for page in pdf.pages:
+                npages += 1
+                chars += len(page.chars)
+                tables = [t for t in page.extract_tables() if t and max(map(len, t)) > 1]
+                if not tables and page.chars:
+                    no_table.append(page.page_number)
+                for t in tables:
+                    rows = [[text(c.replace("\n", " ") if c else c) for c in r] for r in t]
+                    last = grids[-1] if grids else None
+                    # A table with the same width on the next page continues the previous one.
+                    if last and last.page[-1] == page.page_number - 1 and len(last.rows[0]) == len(rows[0]):
+                        start = last.row_no[-1]
+                    else:
+                        last = Grid(f"table {len(grids) + 1}", "pdf", [], [], page=[], meta={})
+                        grids.append(last)
+                        start = 0
+                    last.rows += rows
+                    last.row_no += range(start + 1, start + len(rows) + 1)
+                    last.page += [page.page_number] * len(rows)
+                page.close()
+    except Exception as e:  # pdfminer raises many types on malformed input
+        raise Unreadable(f"PDF could not be read: {e}") from e
+    if not chars:
+        raise Unreadable(f"Scanned PDF ({npages} pages, no text layer); needs OCR", "needs_ocr")
+    if not grids:
+        raise Unreadable("PDF has text but no ruled tables; needs document extraction", "needs_extraction")
+    for g in grids:
+        g.meta["pages_without_tables"] = no_table
+    return grids
+
+
+def read_parquet(path: Path, ext: str) -> list[Grid]:
+    names = pq.read_schema(path).names
+    cols = ", ".join(f'"{n.replace(chr(34), chr(34) * 2)}"::VARCHAR AS c{i}' for i, n in enumerate(names))
+    sql = (
+        f"SELECT row_number() OVER () AS _row, NULL::INT AS _page, NULL::BIGINT AS _parent, {cols} "
+        f"FROM read_parquet('{sql_str(path)}')"
+    )
+    return [Grid("", "parquet", parquet_sql=sql, header=names, meta={"width": len(names)})]
+
+
+READERS = {
+    **dict.fromkeys(["csv", "tsv", "txt"], read_delimited),
+    **dict.fromkeys(["xlsx", "xlsm", "xls", "xlsb"], read_excel),
+    **dict.fromkeys(["json", "jsonl", "ndjson"], read_json),
+    "pdf": read_pdf,
+    "parquet": read_parquet,
+}
+
+
+def sql_str(p: Any) -> str:
+    return str(p).replace("'", "''")
+
+
+def sniff_ext(path: Path, ext: str) -> str:
+    """Files are often mislabelled: an .xls that is really CSV, HTML or XLSX."""
+    with path.open("rb") as f:
+        head = f.read(512)
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    if head.startswith(b"PK\x03\x04") and ext in ("xls", "csv", "txt", "xlsx"):
+        return "xlsx"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return "xls"
+    if ext in ("xls", "xlsx", "csv") and head.lstrip().lower().startswith((b"<html", b"<!doctype", b"<table")):
+        raise Unreadable(f"File is an HTML page saved as .{ext}", "unsupported")
+    if ext in ("xls", "xlsx") and b"\0" not in head:
+        return "csv"
+    return ext
+
+
+def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
+    """Persist a grid as text-only parquet and return (rows, columns)."""
+    if g.parquet_sql:
+        con = duckdb.connect()
+        try:
+            con.execute(f"COPY ({g.parquet_sql}) TO '{sql_str(out)}' (FORMAT parquet)")
+            n = con.execute(f"SELECT count(*) FROM '{sql_str(out)}'").fetchone()[0]
+            return n, g.meta["width"]
+        except duckdb.Error:
+            if not g.meta.get("fallback"):
+                raise
+            slow = _python_csv(source, g.meta["encoding"], g.meta["delimiter"], g.meta)
+            g.rows, g.row_no, g.meta = slow.rows, slow.row_no, slow.meta
+        finally:
+            con.close()
+    rows, n = g.rows or [], len(g.rows or [])
+    width = max((len(r) for r in rows), default=0)
+    cols: dict[str, pa.Array] = {
+        "_row": pa.array(g.row_no or [], pa.int64()),
+        "_page": pa.array(g.page or [None] * n, pa.int32()),
+        "_parent": pa.array(g.parent_row or [None] * n, pa.int64()),
+    }
+    for i in range(width):
+        cols[f"c{i}"] = pa.array([r[i] if i < len(r) else None for r in rows], pa.string())
+    pq.write_table(pa.table(cols), out)
+    return n, width
+
+
+def read(path: Path, ext: str) -> Iterable[Grid]:
+    ext = sniff_ext(path, ext)
+    if ext not in READERS:
+        raise Unreadable(f"No reader for .{ext or '(none)'} files yet", "unsupported")
+    return READERS[ext](path, ext)
+
+
+def iter_rows(parquet: Path) -> Iterator[tuple]:
+    t = pq.read_table(parquet)
+    yield from zip(*(c.to_pylist() for c in t.columns))

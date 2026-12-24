@@ -1,0 +1,285 @@
+"""What a column means, and which layouts describe the same kind of record."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+
+# concept -> (required type or None, role, names). Net, gross and VAT stay separate on purpose, as do
+# payment, invoice and transaction dates: similar names are not proof that columns are equivalent.
+CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
+    "supplier_name": (
+        "text",
+        "org",
+        [
+            "supplier",
+            "supplier name",
+            "vendor",
+            "vendor name",
+            "payee",
+            "payee name",
+            "beneficiary",
+            "beneficiary name",
+            "creditor",
+            "creditor name",
+            "merchant",
+            "merchant name",
+            "paid to",
+            "name of supplier",
+            "suppliers name",
+        ],
+    ),
+    "customer_name": ("text", "org", ["customer", "customer name", "client", "client name", "debtor name"]),
+    "company_name": (
+        "text",
+        "org",
+        ["company", "company name", "registered name", "organisation name", "organization name"],
+    ),
+    "company_number": (
+        "id",
+        "org_id",
+        [
+            "company number",
+            "company no",
+            "registration no",
+            "registration number",
+            "company registration number",
+            "company reg no",
+            "crn",
+            "company registration no",
+            "reg no",
+        ],
+    ),
+    "publisher_name": (
+        "text",
+        None,
+        [
+            "body name",
+            "body",
+            "council",
+            "council name",
+            "authority",
+            "authority name",
+            "local authority",
+            "organisation code",
+        ],
+    ),
+    "payment_date": (
+        "date",
+        None,
+        ["payment date", "date paid", "paid on", "paid date", "pay date", "date of payment"],
+    ),
+    "transaction_date": ("date", None, ["transaction date", "date of transaction", "trans date"]),
+    "invoice_date": ("date", None, ["invoice date", "date of invoice"]),
+    "posting_date": ("date", None, ["posting date", "posted date", "date posted", "gl date"]),
+    "date": ("date", None, ["date"]),
+    "amount": (
+        "number",
+        None,
+        [
+            "amount",
+            "value",
+            "expenditure",
+            "payment amount",
+            "amount paid",
+            "payment value",
+            "transaction amount",
+            "spend",
+            "paid amount",
+            "transaction value",
+        ],
+    ),
+    "net_amount": (
+        "number",
+        None,
+        [
+            "net amount",
+            "net",
+            "amount net",
+            "net value",
+            "amount excl vat",
+            "amount excluding vat",
+            "amount ex vat",
+            "net of vat",
+        ],
+    ),
+    "gross_amount": (
+        "number",
+        None,
+        [
+            "gross amount",
+            "gross",
+            "amount gross",
+            "gross value",
+            "amount incl vat",
+            "amount including vat",
+            "amount inc vat",
+        ],
+    ),
+    "vat_amount": ("number", None, ["vat", "vat amount", "irrecoverable vat", "tax amount"]),
+    "department": (
+        "text",
+        None,
+        [
+            "department",
+            "directorate",
+            "service area",
+            "department name",
+            "directorate name",
+            "dept",
+            "service",
+            "service area name",
+        ],
+    ),
+    "expense_category": (
+        "text",
+        None,
+        [
+            "expense type",
+            "expense category",
+            "expenditure category",
+            "expense area",
+            "category",
+            "spend category",
+            "expenditure type",
+            "purpose of expenditure",
+            "purpose",
+        ],
+    ),
+    "transaction_ref": (
+        "id",
+        None,
+        [
+            "transaction number",
+            "transaction no",
+            "transaction ref",
+            "transaction reference",
+            "transaction id",
+            "trans no",
+            "payment reference",
+            "payment ref",
+        ],
+    ),
+    "invoice_ref": ("id", None, ["invoice number", "invoice no", "invoice ref", "invoice reference", "inv no"]),
+    "description": ("text", None, ["description", "details", "narrative", "detail"]),
+}
+LOOKUP = {n: c for c, (_, _, names) in CONCEPTS.items() for n in names}
+REFERENCE = re.compile(r"(^|_)(ref|reference)(_|$)")
+NOISE = {"gbp", "usd", "eur", "£", "$", "€", "the"}
+
+
+def phrase(header: str) -> str:
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", header)
+    s = re.sub(r"[^\w£$€]+|_", " ", s.lower(), flags=re.UNICODE).strip()
+    words = [w for w in s.split() if w not in NOISE]
+    return " ".join(words) or s
+
+
+def slug(s: str, default: str = "column") -> str:
+    s = re.sub(r"\W+", "_", phrase(s).replace(" ", "_"), flags=re.UNICODE).strip("_")[:60]
+    if not s:
+        return default
+    return f"n_{s}" if s[0].isdigit() else s
+
+
+def compatible(need: str | None, kind: str) -> bool:
+    return (
+        need is None
+        or kind == "empty"
+        or need == kind
+        or (need == "id" and kind in ("text", "integer"))
+        or (need == "number" and kind in ("integer", "decimal", "double"))
+        or (need == "date" and kind in ("date", "timestamp"))
+    )
+
+
+def map_columns(
+    names: list[str], kinds: list[str], decided: dict[str, str], family: str
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (key, how, conflicts). User decisions win; then the vocabulary; then the cleaned header."""
+    keys: list[str] = []
+    how: list[str] = []
+    conflicts: list[str] = []
+    for n, k in zip(names, kinds):
+        p = phrase(n)
+        choice = decided.get(f"{family}|{p}") or decided.get(f"*|{p}")
+        if choice:
+            key, why = slug(choice), "decision"
+        elif p in LOOKUP and compatible(CONCEPTS[LOOKUP[p]][0], k):
+            key, why = LOOKUP[p], "vocabulary"
+        else:
+            key, why = slug(n), "header"
+            if p in LOOKUP:
+                conflicts.append(f"'{n}' looks like {LOOKUP[p]} but holds {k} values")
+        if key in keys:
+            conflicts.append(f"'{n}' and '{names[keys.index(key)]}' both mean {key}")
+            key, why = slug(n), "header"
+            base, i = key, 2
+            while key in keys:
+                key, i = f"{base}_{i}", i + 1
+        keys.append(key)
+        how.append(why)
+    return keys, how, conflicts
+
+
+def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:
+    """Weighted Jaccard over column keys; a shared name holding different types is not a match."""
+    shared = [k for k in a if k in b and compatible(_family(a[k]), b[k])]
+    w = lambda k: 1.5 if k in CONCEPTS else 1.0
+    union = sum(w(k) for k in {*a, *b})
+    return (sum(map(w, shared)) / union if union else 0.0), shared
+
+
+def _family(kind: str) -> str | None:
+    if kind in ("integer", "decimal", "double"):
+        return "number"
+    if kind in ("date", "timestamp"):
+        return "date"
+    return None if kind in ("empty", "text") else kind
+
+
+MONTHS = (
+    "jan feb mar apr may jun jul aug sep sept oct nov dec january february march april june july august "
+    "september october november december q1 q2 q3 q4 sheet table copy final"
+).split()
+
+
+def dataset_name(candidates: list[str], fallback: str) -> str:
+    words: Counter = Counter()
+    for c in candidates:
+        w = [x for x in re.split(r"[^a-z]+", phrase(c).lower()) if len(x) > 1 and x not in MONTHS]
+        if w:
+            words["_".join(w[-3:])] += 1
+    return words.most_common(1)[0][0] if words else fallback
+
+
+ORG_SUFFIX = {
+    "limited",
+    "plc",
+    "llp",
+    "llc",
+    "inc",
+    "incorporated",
+    "corp",
+    "corporation",
+    "gmbh",
+    "lp",
+    "cic",
+    "co",
+    "company",
+    "sa",
+    "bv",
+    "ag",
+}
+# Case, punctuation and abbreviation differences only. Words are never dropped here.
+ORG_NORM = """trim(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
+  replace(lower({x}), '&', ' and '), '[.''’`]', '', 'g'), '[^\\w]+', ' ', 'g'),
+  '\\bltd\\b', 'limited', 'g'), '\\bpublic limited company\\b', 'plc', 'g'),
+  '\\blimited liability partnership\\b', 'llp', 'g'), '\\s+', ' ', 'g'))"""
+
+
+def org_core(norm: str) -> str:
+    w = norm.split()
+    while len(w) > 1 and w[-1] in ORG_SUFFIX:
+        w.pop()
+    return " ".join(w)

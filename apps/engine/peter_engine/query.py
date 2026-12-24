@@ -1,0 +1,228 @@
+"""Read side: paged tables, provenance, the pipeline graph and locked-down SQL."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from .build import q
+from .readers import sql_str
+from .store import Workspace
+
+MAX_PAGE = 500
+OPS = {
+    "contains": "{c}::VARCHAR ILIKE '%' || ? || '%' ESCAPE '\\'",
+    "eq": "{c}::VARCHAR = ?",
+    "gte": "{c} >= ?",
+    "lte": "{c} <= ?",
+}
+INTERNAL = ("_id", "_parent_id", "_file", "_sheet", "_row", "_page", "_part", "_fp")
+
+
+class NoBuild(LookupError):
+    pass
+
+
+def connect(ws: Workspace, sandbox: bool = False) -> duckdb.DuckDBPyConnection:
+    b = ws.latest_build()
+    if not b:
+        raise NoBuild("Nothing has been built yet")
+    con = duckdb.connect(str(b["path"]), read_only=True)
+    if sandbox:  # user and agent SQL: no files, no network, no settings changes
+        con.execute("SET enable_external_access=false")
+        con.execute("SET memory_limit='2GB'")
+        con.execute("SET lock_configuration=true")
+    return con
+
+
+def dicts(cur: Any) -> list[dict]:
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, r)) for r in cur.fetchall()]
+
+
+def tables(con: duckdb.DuckDBPyConnection) -> list[dict]:
+    out = []
+    for (t,) in con.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema='main' ORDER BY 1"
+    ).fetchall():
+        cols = con.execute(
+            "SELECT column_name, data_type FROM information_schema.columns WHERE "
+            "table_schema='main' AND table_name=? ORDER BY ordinal_position",
+            [t],
+        ).fetchall()
+        out.append(
+            {
+                "name": t,
+                "rows": con.execute(f"SELECT count(*) FROM {q(t)}").fetchone()[0],
+                "derived": t in ("organisations", "organisation_names"),
+                "columns": [{"name": c, "type": ty} for c, ty in cols if c not in INTERNAL],
+            }
+        )
+    return out
+
+
+def page(
+    con: duckdb.DuckDBPyConnection,
+    table: str,
+    offset: int = 0,
+    limit: int = 100,
+    sort: str | None = None,
+    desc: bool = False,
+    filters: list[dict] | None = None,
+) -> dict:
+    known = {
+        r[0]
+        for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema='main' AND table_name=?", [table]
+        ).fetchall()
+    }
+    if not known:
+        raise KeyError(table)
+    where, args = [], []
+    for f in filters or []:
+        if f["column"] not in known or f["op"] not in OPS:
+            raise ValueError(f"Bad filter: {f}")
+        v = str(f["value"])
+        if f["op"] == "contains":
+            v = v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append(OPS[f["op"]].format(c=q(f["column"])))
+        args.append(v)
+    if sort and sort not in known:
+        raise ValueError(f"Unknown column: {sort}")
+    cond = f" WHERE {' AND '.join(where)}" if where else ""
+    order = f" ORDER BY {q(sort)} {'DESC' if desc else 'ASC'} NULLS LAST, rowid" if sort else ""
+    total = con.execute(f"SELECT count(*) FROM {q(table)}{cond}", args).fetchone()[0]
+    hide = ", ".join(q(c) for c in ("_fp", "_part") if c in known)
+    rows = dicts(
+        con.execute(
+            f"SELECT *{f' EXCLUDE ({hide})' if hide else ''} FROM {q(table)}{cond}{order} "
+            f"LIMIT {min(int(limit), MAX_PAGE)} OFFSET {int(offset)}",
+            args,
+        )
+    )
+    return {"total": total, "offset": offset, "rows": rows}
+
+
+def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str) -> dict:
+    """Follow a database row back to the exact source cells."""
+    if table not in {t["name"] for t in tables(con)}:
+        raise KeyError(table)
+    row = dicts(con.execute(f"SELECT * EXCLUDE (_fp) FROM {q(table)} WHERE _id=?", [row_id]))
+    if not row:
+        raise KeyError(row_id)
+    r = row[0]
+    part = dicts(con.execute("SELECT * FROM _meta.parts WHERE part=?", [r["_part"]]))[0]
+    maps = dicts(con.execute("SELECT * FROM _meta.mappings WHERE layout=? ORDER BY grid_column", [part["layout"]]))
+    raw = dicts(
+        con.execute(
+            f"SELECT * FROM '{sql_str(ws.root / 'grids' / (part['grid'] + '.parquet'))}' WHERE _row=?", [r["_row"]]
+        )
+    )[0]
+    invalid = {
+        c
+        for (c,) in con.execute(
+            "SELECT col FROM _meta.cell_issues WHERE dataset=? AND row_id=?", [table, row_id]
+        ).fetchall()
+    }
+    sheet = part["kind"] == "excel"
+    return {
+        "file": r["_file"],
+        "sheet": r["_sheet"],
+        "row": r["_row"],
+        "page": r["_page"],
+        "table": table,
+        "context": part["context"],
+        "values": [
+            {
+                "column": m["target_column"],
+                "value": r.get(m["target_column"]),
+                "source_column": m["source_column"],
+                "source_value": raw.get(f"c{m['grid_column']}"),
+                "cell": f"{_letter(m['grid_column'])}{r['_row']}" if sheet else None,
+                "how": m["how"],
+                "format": m["format"],
+                "invalid": m["target_column"] in invalid,
+            }
+            for m in maps
+        ],
+    }
+
+
+def _letter(i: int) -> str:
+    s = ""
+    i += 1
+    while i:
+        i, m = divmod(i - 1, 26)
+        s = chr(65 + m) + s
+    return s
+
+
+def graph(ws: Workspace) -> dict:
+    """The pipeline as it actually ran: folders -> layouts -> tables, plus links between tables."""
+    con = connect(ws)
+    try:
+        lay = dicts(
+            con.execute("""SELECT layout, dataset, any_value(kind) AS kind, count(*) AS files,
+            sum(records)::BIGINT AS records, sum(loaded)::BIGINT AS loaded, sum(held)::BIGINT AS held,
+            min(file) AS example, arg_min(sheet, file) AS sheet, list(DISTINCT regexp_replace(split_part(file,'!',1), '/[^/]*$', '') ORDER BY 1)
+            AS folders FROM _meta.parts GROUP BY 1, 2 ORDER BY 2, 5 DESC""")
+        )
+        maps = {}
+        for m in dicts(
+            con.execute(
+                "SELECT layout, source_column, target_column, how, source_type, format "
+                "FROM _meta.mappings ORDER BY grid_column"
+            )
+        ):
+            maps.setdefault(m.pop("layout"), []).append(m)
+        for x in lay:
+            x["columns"] = maps.get(x["layout"], [])
+        return {
+            "layouts": lay,
+            "tables": tables(con),
+            "relationships": dicts(con.execute("SELECT * FROM _meta.relationships")),
+            "files": dicts(con.execute("SELECT * FROM _meta.files ORDER BY path")),
+            "rejected": dicts(con.execute("SELECT reason, count(*) AS rows FROM _meta.rejected_rows GROUP BY 1")),
+        }
+    finally:
+        con.close()
+
+
+def reviews(ws: Workspace) -> list[dict]:
+    con = connect(ws)
+    try:
+        rows = dicts(con.execute("SELECT * FROM _meta.reviews ORDER BY options='[]', affected DESC, title"))
+    finally:
+        con.close()
+    active = ws.active()
+    for r in rows:
+        r["options"], r["evidence"] = json.loads(r["options"]), json.loads(r["evidence"] or "null")
+        r["decided"] = any(o["key"] in active[o["kind"]] for o in r["options"])
+    return rows
+
+
+def run_sql(ws: Workspace, sql: str, limit: int = 500, timeout: float = 20.0) -> dict:
+    con = connect(ws, sandbox=True)
+    timer = threading.Timer(timeout, con.interrupt)
+    try:
+        stmts = con.extract_statements(sql)
+        if len(stmts) != 1 or stmts[0].type != duckdb.StatementType.SELECT:
+            raise ValueError("Only a single SELECT statement is allowed")
+        timer.start()
+        cur = con.execute(stmts[0])
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchmany(limit + 1)
+        return {"columns": cols, "rows": [list(r) for r in rows[:limit]], "truncated": len(rows) > limit}
+    except duckdb.InterruptException as e:
+        raise ValueError(f"Query stopped after {timeout:.0f} seconds") from e
+    finally:
+        timer.cancel()
+        con.close()
+
+
+def export_dir(ws: Workspace) -> Path:
+    return ws.root / "exports"

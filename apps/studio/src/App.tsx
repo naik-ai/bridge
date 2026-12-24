@@ -1,0 +1,138 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Database, FolderPlus, HelpCircle, MessageSquare, Play, Upload, Workflow, SquareTerminal } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { type Graph, type Review, type State, get, num, plural, post, upload } from './api';
+import { Chat } from './Chat';
+import { DataView } from './DataView';
+import { Pipeline } from './Pipeline';
+import { QueryView } from './QueryView';
+import { ReviewView } from './ReviewView';
+
+type View = 'pipeline' | 'data' | 'review' | 'query';
+const VIEWS = [
+  { id: 'pipeline', label: 'Pipeline', icon: Workflow },
+  { id: 'data', label: 'Data', icon: Database },
+  { id: 'review', label: 'Review', icon: HelpCircle },
+  { id: 'query', label: 'Query', icon: SquareTerminal },
+] as const;
+
+export function App() {
+  const qc = useQueryClient();
+  const [view, setView] = useState<View>('pipeline');
+  const [table, setTable] = useState<string>();
+  const [chat, setChat] = useState(() => window.innerWidth > 1100);
+  const [notice, setNotice] = useState<string>();
+  const [adding, setAdding] = useState(false);
+  const state = useQuery({
+    queryKey: ['state'], queryFn: () => get<State>('/api/state'),
+    refetchInterval: (q) => (q.state.data?.job.running ? 700 : false),
+  });
+  const s = state.data;
+  const built = Boolean(s?.summary);
+  const graph = useQuery({ queryKey: ['graph', s?.built_at], queryFn: () => get<Graph>('/api/graph'), enabled: built });
+  const reviews = useQuery({ queryKey: ['reviews', s?.built_at], queryFn: () => get<Review[]>('/api/reviews'), enabled: built });
+  const open = reviews.data?.filter((r) => !r.decided).length ?? 0;
+
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && s && !s.job.running) void qc.invalidateQueries();
+    wasRunning.current = Boolean(s?.job.running);
+  }, [s, qc]);
+
+  const build = async () => {
+    await post('/api/build');
+    await qc.invalidateQueries({ queryKey: ['state'] });
+  };
+  const added = async (work: Promise<Record<string, number>>) => {
+    try {
+      const r = await work;
+      setAdding(false);
+      setNotice(`${plural(r.new ?? 0, 'new file')} added, ${num((r.duplicate ?? 0) + (r.already_known ?? 0))} already here` +
+        (r.failed ? `, ${num(r.failed)} could not be read` : ''));
+      if (r.new) await build();
+      else await qc.invalidateQueries({ queryKey: ['state'] });
+    } catch (e) { setNotice((e as Error).message); }
+  };
+
+  return (
+    <div className="shell">
+      <header className="top">
+        <strong className="brand">Peter</strong>
+        <nav aria-label="Views">
+          {VIEWS.map(({ id, label, icon: Icon }) => (
+            <button key={id} className="tab" aria-label={label} title={label} aria-current={view === id ? 'page' : undefined} onClick={() => setView(id)}>
+              <Icon size={16} aria-hidden /><span>{label}</span>
+              {id === 'review' && open > 0 && <span className="count" aria-label={`${open} open`}>{open}</span>}
+            </button>
+          ))}
+        </nav>
+        <span className="grow" />
+        <span className="status" role="status">
+          {s?.job.running ? <><span className="spin" aria-hidden />{s.job.step}</>
+            : s?.summary ? `${num(s.summary.rows.loaded)} records from ${plural(s.summary.files.parsed ?? 0, 'file')}` : ''}
+        </span>
+        <button className="btn" aria-label="Add data" onClick={() => setAdding(true)}><FolderPlus size={16} aria-hidden /><span>Add data</span></button>
+        <button aria-label={s?.stale ? 'Apply changes' : 'Rebuild'} className={`btn ${s?.stale ? 'primary' : ''}`} disabled={!s || s.job.running} onClick={() => void build()}>
+          <Play size={16} aria-hidden /><span>{s?.stale ? 'Apply changes' : 'Rebuild'}</span>
+        </button>
+        <button className="btn icon" aria-pressed={chat} aria-label="Assistant" title="Assistant" onClick={() => setChat(!chat)}>
+          <MessageSquare size={16} aria-hidden />
+        </button>
+      </header>
+      {(notice || s?.job.error || state.error) && (
+        <div className={`notice ${s?.job.error || state.error ? 'bad' : ''}`} role="alert">
+          <span>{state.error ? 'The engine is not reachable. Start it with: peter serve' : s?.job.error ? `The build failed and the previous database is still in use. ${s.job.error}` : notice}</span>
+          {notice && <button className="link" onClick={() => setNotice(undefined)}>Dismiss</button>}
+        </div>
+      )}
+      <div className="body">
+        <main>
+          {!built ? (
+            state.isLoading ? <p className="empty">Loading…</p> : (
+              <div className="empty">
+                <h1>Add a folder of files</h1>
+                <p>CSV, Excel, JSON, Parquet, PDF tables and zips of these. Originals are kept, and nothing leaves this machine unless you use the assistant.</p>
+                <button className="btn primary" onClick={() => setAdding(true)} disabled={s?.job.running}>Add data</button>
+              </div>)
+          ) : graph.error ? <p className="empty">{graph.error.message}</p> : !graph.data ? <p className="empty">Loading…</p>
+            : view === 'pipeline' ? <Pipeline graph={graph.data} reviews={reviews.data ?? []} onOpen={(t) => { setTable(t); setView('data'); }} />
+            : view === 'data' ? <DataView key={s?.built_at} version={s?.built_at ?? ''} tables={graph.data.tables} table={table} onTable={setTable} />
+            : view === 'review' ? <ReviewView reviews={reviews.data ?? []} />
+            : <QueryView tables={graph.data.tables} />}
+        </main>
+        {chat && <Chat agent={s?.agent} onClose={() => setChat(false)} />}
+      </div>
+      {adding && <AddDialog onClose={() => setAdding(false)} onAdd={added} />}
+    </div>
+  );
+}
+
+function AddDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (w: Promise<Record<string, number>>) => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const folder = useRef<HTMLInputElement>(null);
+  const [path, setPath] = useState('');
+  useEffect(() => {
+    ref.current?.showModal();
+    folder.current?.setAttribute('webkitdirectory', '');
+  }, []);
+  const pick = (l: FileList | null) => l?.length && onAdd(upload([...l]));
+  return (
+    <dialog ref={ref} onClose={onClose} aria-labelledby="add-title">
+      <h2 id="add-title">Add data</h2>
+      <form onSubmit={(e) => { e.preventDefault(); if (path.trim()) onAdd(post('/api/add', { path: path.trim() })); }}>
+        <label htmlFor="path">Folder or file on this computer</label>
+        <div className="inline">
+          <input id="path" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/Users/you/Documents/exports" autoFocus />
+          <button className="btn primary" disabled={!path.trim()}>Add</button>
+        </div>
+      </form>
+      <p className="muted">Best for large folders, because nothing is uploaded through the browser.</p>
+      <div className="inline">
+        <label className="btn"><Upload size={16} aria-hidden />Choose files<input type="file" multiple hidden onChange={(e) => pick(e.target.files)} /></label>
+        <label className="btn"><FolderPlus size={16} aria-hidden />Choose folder<input ref={folder} type="file" multiple hidden onChange={(e) => pick(e.target.files)} /></label>
+        <span className="grow" />
+        <button className="btn" onClick={() => ref.current?.close()}>Cancel</button>
+      </div>
+    </dialog>
+  );
+}
