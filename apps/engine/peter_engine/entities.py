@@ -570,7 +570,8 @@ def relationships(b: Builder) -> None:
             if inc >= (0.6 if named == 3 else 0.9):
                 options.append((named, inc, kd, kc))
         if (ds, c) in keys:  # a key that points at another key is only a link if names agree
-            options = [o for o in options if o[0] and stats[(o[2], o[3])][0] >= n]
+            # and say it is an identifier: two lists of organisations both have a phone number
+            options = [o for o in options if o[0] and naming.split(o[3], tag[o[2]])[1] and stats[(o[2], o[3])][0] >= n]
         if not options:
             continue
         named, inc, kd, kc = max(options)
