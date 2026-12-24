@@ -5,11 +5,11 @@ import { X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { type Graph, type Layout, type Review, type Table, num, plural } from './api';
 
-type Kind = 'source' | 'layout' | 'table';
+type Kind = 'source' | 'layout' | 'table' | 'output';
 type Data = { kind: Kind; title: string; lines: string[]; warn?: string; ref?: string };
 type Step = Node<Data, 'step'>;
 const W = 220, H = 84;
-const LABEL: Record<Kind, string> = { source: 'Source', layout: 'Layout', table: 'Table' };
+const LABEL: Record<Kind, string> = { source: 'Source', layout: 'Layout', table: 'Table', output: 'Your output' };
 
 function StepNode({ data, selected }: NodeProps<Step>) {
   return (
@@ -52,7 +52,7 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
   }
   const linked = new Set(graph.relationships.map((r) => r.to_table));
   for (const t of graph.tables) {
-    if (t.derived && !linked.has(t.name)) continue;
+    if (t.output || (t.derived && !linked.has(t.name))) continue;
     add(`t:${t.name}`, { kind: 'table', title: t.name, ref: t.name, lines: [`${num(t.rows)} rows · ${plural(t.columns.length, 'column')}`] });
   }
   // Sources and layouts keep fixed columns; tables step right along their links so arrows read left to right.
@@ -73,6 +73,19 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
   for (const r of graph.relationships) {
     link(`t:${r.from_table}`, `t:${r.to_table}`, { label: r.from_column.replace(/^_/, ''), style: { strokeDasharray: r.kind === 'inferred' ? '5 4' : undefined } });
   }
+  const made = [...new Set(graph.outputs.map((o) => o.name))];
+  const right = Math.max(1, ...graph.tables.filter((t) => !t.output).map((t) => 2 + depth.get(t.name)!)) + 1;
+  let floor = -Infinity;
+  made.forEach((name) => {
+    const t = graph.tables.find((x) => x.name === name)!;
+    add(`o:${name}`, { kind: 'output', title: name, ref: name, lines: [`${num(t.rows)} rows · ${plural(t.columns.length, 'column')}`] });
+    const from = [...new Set(graph.outputs.filter((o) => o.name === name).map((o) => o.source_table))];
+    // Half a step off the table rows, so the line passes between tables rather than behind them.
+    const y = Math.max(...from.map((f) => nodes.find((n) => n.id === `t:${f}`)!.position.y)) + step / 2;
+    nodes[nodes.length - 1]!.position = { x: right * (W + 90), y: Math.max(y, floor) };
+    floor = nodes[nodes.length - 1]!.position.y + H + 24;
+    for (const f of from) link(`t:${f}`, `o:${name}`);
+  });
   return { nodes, edges };
 }
 
@@ -96,7 +109,7 @@ export function Pipeline({ graph, reviews, onOpen }: { graph: Graph; reviews: Re
           <div className="inline"><h2>{pick.title}</h2><span className="grow" />
             <button className="btn icon" aria-label="Close details" onClick={() => setPick(undefined)}><X size={16} /></button></div>
           {pick.kind === 'layout' && <LayoutDetail l={graph.layouts.find((l) => l.layout === pick.ref)!} />}
-          {pick.kind === 'table' && <TableDetail t={graph.tables.find((t) => t.name === pick.ref)!} graph={graph} onOpen={onOpen} />}
+          {(pick.kind === 'table' || pick.kind === 'output') && <TableDetail t={graph.tables.find((t) => t.name === pick.ref)!} graph={graph} onOpen={onOpen} />}
           {pick.kind === 'source' && <SourceDetail folder={pick.ref!} graph={graph} />}
         </aside>
       )}

@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import agent, build, export, query
-from .store import Workspace
+from .store import Workspace, now
 
 LOCAL = {"localhost", "127.0.0.1", "[::1]", "testserver"}
 
@@ -35,6 +35,15 @@ class Decision(BaseModel):
 
 class Sql(BaseModel):
     sql: str
+
+
+class Saved(BaseModel):
+    name: str
+    sql: str
+
+
+class Wanted(BaseModel):
+    columns: list[str]
 
 
 class PageReq(BaseModel):
@@ -217,6 +226,28 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
     @app.post("/api/sql")
     def sql(s: Sql):
         return ok(query.run_sql(ws, s.sql))
+
+    @app.get("/api/queries")
+    def queries():
+        return ok(ws.rows("SELECT name, sql FROM queries ORDER BY name"))
+
+    @app.post("/api/queries")
+    def save_query(s: Saved):
+        if not s.name.strip():
+            raise ValueError("Give the query a name")
+        with ws.db() as c:
+            c.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (s.name.strip(), s.sql, now()))
+        return ok({"ok": True})
+
+    @app.post("/api/queries/delete")
+    def delete_query(s: Saved):
+        with ws.db() as c:
+            c.execute("DELETE FROM queries WHERE name=?", (s.name,))
+        return ok({"ok": True})
+
+    @app.post("/api/outputs/suggest")
+    def suggest(w: Wanted):
+        return ok(query.suggest_output(ws, w.columns))
 
     @app.get("/api/export/{fmt}")
     def download(fmt: str):

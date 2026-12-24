@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+import os
+import threading
+from collections import Counter, defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,11 +17,15 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import entities, quality, readers, regions, semantics
+from . import entities, quality, readers, regions, semantics, typing_
 from .store import Workspace, now
 from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
 
 MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
+
+
+RESERVED = ("organisations", "organisation_names")
+NESTED = ("json", "xml", "avro", "sql")  # each list or table inside the file has its own meaning
 
 
 class AccountingError(RuntimeError):
@@ -139,6 +146,7 @@ class Builder:
                 ("Resolving organisations", self.resolve),
                 ("Discovering relationships", self.relate),
                 ("Checking quality", self.check),
+                ("Preparing outputs", self.outputs),
                 ("Accounting for every row", self.finish),
             ]
             for label, fn in steps:
@@ -237,6 +245,7 @@ class Builder:
                 found = regions.find(rows, src_no, meta, g["nrows"], last)
                 pos = {n: i for i, n in enumerate(src_no)}
                 header_cells = {r.idx: [rows[pos[r.header_row]][c] for c in r.cols] for r in found if r.header_row}
+            before = len(self.parts)
             for r in found:
                 st = regions.row_status_sql(
                     r, meta.get("sum_rows") or [], header_cells.get(r.idx) if header_cells else None
@@ -244,13 +253,14 @@ class Builder:
                 if meta.get("header"):
                     st = "'record'"
                 self.parts.append(Part(f"{g['id']}_{r.idx}", g, src, r, st))
-            self.unplaced.append({"grid": g, "parts": [p for p in self.parts if p.grid is g]})
+            self.unplaced.append({"grid": g, "parts": self.parts[before:]})
+        self.per_grid = Counter(p.grid["id"] for p in self.parts)
 
     def body(self, p: Part, extra: str = "") -> str:
         """Rows of one table, labelled."""
         cols = ", ".join(f"c{c}" for c in p.region.cols)
         nonempty = " OR ".join(f"c{c} IS NOT NULL" for c in p.region.cols)
-        multi = sum(1 for x in self.parts if x.grid is p.grid) > 1
+        multi = self.per_grid[p.grid["id"]] > 1
         side = f" AND ({nonempty})" if multi else ""
         return (
             f"(SELECT _row, _page, _parent, {cols}, {p.status_sql} AS _status "
@@ -259,15 +269,45 @@ class Builder:
 
     # ---- 2. types ----------------------------------------------------------
     def type_columns(self) -> None:
+        # A profile depends only on the stored file and the engine's own rules, so it is reused between builds.
+        rules = h(*(Path(m.__file__).read_text() for m in (typing_, regions)))
+        sig = {p.id: h(rules, p.status_sql, p.region, self.per_grid[p.grid["id"]]) for p in self.parts}
+        cache = {r["part"]: r for r in self.ws.rows("SELECT * FROM profiles")}
+        todo = []
+        for p in self.parts:
+            hit = cache.get(p.id)
+            if hit and hit["sig"] == sig[p.id]:
+                p.counts, stats = json.loads(hit["counts"]), json.loads(hit["stats"])
+                p.kinds = [decide(s, semantics.phrase(n)) for s, n in zip(stats, p.region.names)]
+            else:
+                todo.append(p)
+        if todo:
+            local = threading.local()
+
+            def work(p: Part) -> tuple:
+                if not hasattr(local, "con"):
+                    local.con = self.con.cursor()
+                    for m in MACROS:
+                        local.con.execute(m)
+                con = local.con
+                con.execute(f"CREATE OR REPLACE TEMP TABLE body AS FROM {self.body(p)}")
+                counts = dict(con.execute("SELECT _status, count(*) FROM body GROUP BY 1").fetchall())
+                con.execute("DELETE FROM body WHERE _status != 'record'")
+                stats = profile(con, "body", [f"c{c}" for c in p.region.cols], counts.get("record", 0))
+                return p, counts, stats
+
+            saved = []
+            with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+                for i, (p, counts, stats) in enumerate(pool.map(work, todo), 1):
+                    p.counts = counts
+                    p.kinds = [decide(s, semantics.phrase(n)) for s, n in zip(stats, p.region.names)]
+                    saved.append((p.id, sig[p.id], json.dumps(counts), json.dumps(stats)))
+                    if i % 200 == 0:
+                        self.progress(f"Typing columns {i}/{len(todo)}")
+            with self.ws.db() as c:
+                c.executemany("INSERT OR REPLACE INTO profiles VALUES(?,?,?,?)", saved)
         keep = []
         for p in self.parts:
-            self.con.execute(f"CREATE OR REPLACE TEMP TABLE body AS FROM {self.body(p)}")
-            p.counts = dict(self.con.execute("SELECT _status, count(*) FROM body GROUP BY 1").fetchall())
-            self.con.execute("DELETE FROM body WHERE _status != 'record'")
-            p.kinds = [
-                decide(profile(self.con, "body", f"c{c}", p.counts.get("record", 0)), semantics.phrase(n))
-                for c, n in zip(p.region.cols, p.region.names)
-            ]
             # Unnamed columns with nothing in them are layout, not data.
             real = [
                 i
@@ -279,10 +319,10 @@ class Builder:
             p.kinds = [p.kinds[i] for i in real]
             if p.region.cols:
                 keep.append(p)
-        self.con.execute("DROP TABLE IF EXISTS body")
         self.parts = keep
+        kept = {p.id for p in keep}
         for u in self.unplaced:
-            u["parts"] = [p for p in u["parts"] if p in keep]
+            u["parts"] = [p for p in u["parts"] if p.id in kept]
 
     # ---- 3. layouts and datasets -------------------------------------------
     def group(self) -> None:
@@ -291,7 +331,7 @@ class Builder:
             headerless = "no_header" in p.region.issues
             sig = [semantics.phrase(n) for n in p.region.names]
             p.family = h(
-                p.grid["sheet"] if p.grid["kind"] == "json" else "",
+                p.grid["sheet"] if p.grid["kind"] in NESTED else "",
                 *sig,
                 *([k.kind for k in p.kinds] if headerless else []),
                 *([p.id] if headerless and len(sig) < 3 else []),
@@ -345,7 +385,7 @@ class Builder:
                     break
                 if False in verdicts:
                     continue
-                if a.grid["kind"] == b.grid["kind"] == "json" and a.grid["sheet"] != b.grid["sheet"]:
+                if a.grid["kind"] == b.grid["kind"] and a.grid["kind"] in NESTED and a.grid["sheet"] != b.grid["sheet"]:
                     continue  # nested JSON lists are different things even if fields look alike
                 if any("no_header" in x.region.issues for x in (a, b)):
                     continue
@@ -389,7 +429,7 @@ class Builder:
             parts = [p for f in fs for p in fams[f]]
             hints = []
             for p in parts:
-                if p.grid["kind"] == "json" and p.grid["sheet"]:
+                if p.grid["kind"] in NESTED and p.grid["sheet"]:
                     hints.append(p.grid["sheet"].split(".")[-1])
                 else:
                     full = Path(p.source["path"].split("!")[-1])
@@ -489,6 +529,7 @@ class Builder:
             "source_row BIGINT, reason VARCHAR, content VARCHAR)"
         )
         by_grid = {(p.grid["id"]): p for p in self.parts}
+        self.con.execute("BEGIN")
         for ds, parts in self.datasets.items():
             keys = list(dict.fromkeys(k for p in parts for k in p.keys))
             types = {}
@@ -535,12 +576,15 @@ class Builder:
                     f"'{p.id}', {fp}, {', '.join(exprs)} FROM {self.body(p)} WHERE _status='record'"
                 )
                 self._cell_issues(ds, p, types)
+                if not set(p.counts) - {"record", "blank"}:
+                    continue
                 bad = ", ".join(f"c{c}" for c in p.region.cols)
                 self.con.execute(
                     f"INSERT INTO _meta.rejected_rows SELECT '{file}', '{sheet}', '{p.id}', _row, _status, "
                     f"to_json([{bad}]) FROM {self.body(p)} WHERE _status NOT IN ('record','blank')"
                 )
         self._outside()
+        self.con.execute("COMMIT")
 
     def _cell_issues(self, ds: str, p: Part, types: dict[str, str]) -> None:
         for k, c, kd in zip(p.keys, p.region.cols, p.kinds):
@@ -687,7 +731,48 @@ class Builder:
     def check(self) -> None:
         quality.check(self)
 
-    # ---- 9. accounting -----------------------------------------------------
+    # ---- 9. the user's own final format --------------------------------------
+    def outputs(self) -> None:
+        """Tables shaped by the user: chosen columns, names and order, from one or more discovered tables."""
+        self.con.execute(
+            "CREATE TABLE _meta.outputs(name VARCHAR, position INT, col VARCHAR, source_table VARCHAR, "
+            "source_column VARCHAR)"
+        )
+        for name, spec in sorted(self.dec["output"].items()):
+            problems, selects, rows = [], [], []
+            if name in self.datasets or name in RESERVED:
+                problems.append(f"The name {name} is already used by another table.")
+            for table, mapping in spec["sources"].items():
+                have = self.columns.get(table)
+                if have is None:
+                    problems.append(f"The table {table} no longer exists.")
+                    continue
+                cols = []
+                for i, c in enumerate(spec["columns"]):
+                    src = mapping.get(c)
+                    if src and src not in have:
+                        problems.append(f"{table} has no column {src}, so {c} is empty for its rows.")
+                        src = None
+                    cols.append(f"{q(src) if src else 'NULL'} AS {q(c)}")
+                    rows.append((name, i, c, table, src))
+                selects.append(f"SELECT _id, _file, _sheet, _row, _page, {', '.join(cols)} FROM {q(table)}")
+            blocked = not selects or name in self.datasets or name in RESERVED
+            if not blocked:
+                self.con.execute(f"CREATE TABLE {q(name)} AS {' UNION ALL '.join(selects)}")
+                self.insert("_meta.outputs", rows)
+                for c in spec["columns"]:
+                    if not any(m.get(c) for m in spec["sources"].values()):
+                        problems.append(f"Nothing supplies {c}, so it is empty.")
+            if problems:
+                self.review(
+                    "output",
+                    name,
+                    f"Output {name} {'could not be made' if blocked else 'is incomplete'}",
+                    " ".join(problems),
+                    "Edit the output.",
+                )
+
+    # ---- 10. accounting -----------------------------------------------------
     def finish(self) -> None:
         con = self.con
         ledger, totals = [], defaultdict(int)

@@ -6,11 +6,14 @@ rebuilding is a complete rollback.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import shutil
 import sqlite3
+import tarfile
 import zipfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -27,10 +30,12 @@ CREATE TABLE IF NOT EXISTS grids(
 CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
   status TEXT NOT NULL, author TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL, closed_at TEXT);
+CREATE TABLE IF NOT EXISTS profiles(part TEXT PRIMARY KEY, sig TEXT NOT NULL, counts TEXT NOT NULL, stats TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS queries(name TEXT PRIMARY KEY, sql TEXT NOT NULL, saved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS builds(
   id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, file TEXT NOT NULL, summary TEXT NOT NULL);
 """
-DECISION_KINDS = {"map_column", "merge_families", "date_order", "org_match", "org_split", "overlap"}
+DECISION_KINDS = {"map_column", "merge_families", "date_order", "org_match", "org_split", "overlap", "output"}
 MAX_ARCHIVE_DEPTH = 4
 MAX_ARCHIVE_BYTES = 20 * 1024**3
 MAX_ARCHIVE_RATIO = 200
@@ -44,6 +49,21 @@ def now() -> str:
 def sha256(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _output(name: str, spec: Any) -> tuple[str, dict]:
+    from .semantics import slug
+
+    try:
+        names = [slug(c) for c in spec["columns"]]
+        sources = {str(t): {slug(c): str(v) for c, v in m.items() if v} for t, m in dict(spec["sources"]).items()}
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError("An output needs a list of columns and the sources for them") from e
+    if not name.strip() or not names or not sources:
+        raise ValueError("An output needs a name, at least one column and at least one source table")
+    if len(set(names)) != len(names):
+        raise ValueError("Two output columns have the same name")
+    return slug(name), {"columns": names, "sources": sources}
 
 
 class Workspace:
@@ -115,6 +135,10 @@ class Workspace:
             self._record(name, sha, size, ext, "duplicate", f"Identical to {twin[0]['path']}")
             counts["duplicate"] += 1
             return
+        if ext in ("gz", "tgz", "tar"):
+            self._record(name, sha, size, ext, "archive", None)
+            self._untar(dest, name, counts, depth + 1)
+            return
         if ext == "zip":
             self._record(name, sha, size, ext, "archive", None)
             self._unzip(dest, name, counts, depth + 1)
@@ -152,6 +176,46 @@ class Workspace:
         except zipfile.BadZipFile as e:
             fail(f"Corrupt archive: {e}")
 
+    def _untar(self, f: Path, name: str, counts: dict[str, int], depth: int) -> None:
+        """tar, tar.gz and single .gz files. Streams are cut off at a size limit; links are never followed."""
+
+        def fail(reason: str, member: str = "") -> None:
+            counts["failed"] += 1
+            self._record(f"{name}!{member}", None, 0, "", "failed", reason)
+
+        if depth > MAX_ARCHIVE_DEPTH:
+            return fail(f"Archive nested deeper than {MAX_ARCHIVE_DEPTH} levels")
+        left = min(MAX_ARCHIVE_BYTES, f.stat().st_size * MAX_ARCHIVE_RATIO + 10**8)
+
+        def take(src: Any, member: str) -> bool:
+            nonlocal left
+            tmp = self.root / "tmp" / hashlib.sha256(f"{name}!{member}".encode()).hexdigest()
+            try:
+                with tmp.open("wb") as out:
+                    while chunk := src.read(2**20):
+                        left -= len(chunk)
+                        if left < 0:
+                            fail("Archive expands to a suspicious size; stopped here", member)
+                            return False
+                        out.write(chunk)
+                self._add(tmp, f"{name}!{member}", counts, depth)
+                return True
+            finally:
+                tmp.unlink(missing_ok=True)
+
+        try:
+            if tarfile.is_tarfile(f):
+                with tarfile.open(f) as t:
+                    for m in t:
+                        if m.isfile() and PurePosixPath(m.name).name not in SKIP_NAMES:
+                            if not take(t.extractfile(m), m.name):
+                                return
+            else:
+                with gzip.open(f) as src:
+                    take(src, PurePosixPath(name).name.removesuffix(".gz"))
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+            fail(f"Corrupt archive: {e}")
+
     # ---- decisions ---------------------------------------------------------
     def decide(
         self, kind: str, key: str, value: Any, author: str = "user", note: str = "", status: str = "active"
@@ -160,6 +224,8 @@ class Workspace:
             raise ValueError(f"Unknown decision kind: {kind}")
         if status not in ("active", "proposed"):
             raise ValueError(f"Bad status: {status}")
+        if kind == "output":
+            key, value = _output(key, value)
         with self.db() as c:
             if status == "active":
                 c.execute(

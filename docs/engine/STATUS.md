@@ -35,6 +35,8 @@ Column names, samples and query results it reads are sent to the Claude API.
 | Table links found | nycflights13, real | 5 of 5, 0 extra |
 | Records loaded | nycflights13, real | 367,687 of 367,687 |
 | Build speed | 5,000,000 generated rows, 295 MB CSV, 4 CPUs | 19.7 s, 1.9 GB peak memory |
+| Many small files, first build | 1,000 generated CSVs, 200,000 rows | about 40 s, 0.3 GB |
+| Same workspace, rebuild | Same | about 20 s |
 | Page of rows | Same | about 30 ms; first page of a sort 0.2 s; middle of a sort 1.8 s |
 
 The synthetic files and the engine have the same author, so those scores show the engine does what was intended, not how it
@@ -44,22 +46,24 @@ copes with files nobody designed. That needs the public-data evaluation below, w
 
 | Area | State |
 |---|---|
-| CSV, TSV, Excel, JSON, JSONL, Parquet, nested zip | Working, tested |
+| CSV, TSV, Excel, JSON, JSONL, Parquet, zip, tar, gzip | Working, tested |
+| HTML, Markdown and Word tables, XML, Avro, SQL dumps | Working. Tested on small written examples only |
 | PDF tables | Ruled tables with real text only. Scans and unruled layouts are reported, not read |
 | Table finding, layout grouping, column naming, types | Working, tested |
 | Review questions, decisions, undo | Working, tested in a browser |
 | Company matching, table links | Working, tested. People and other entity types not built |
 | Source tracing | Working, tested |
 | Unusual amounts, possible duplicates, missing months | Working. No accuracy measured |
-| PostgreSQL, CSV, Excel, Parquet, DuckDB export | PostgreSQL, CSV and Excel tested. Parquet and DuckDB not tested. PostgreSQL is command line only |
+| PostgreSQL, CSV, Excel, Parquet, DuckDB export | PostgreSQL, CSV and Excel tested. Parquet and DuckDB not tested. PostgreSQL also works from the app |
 | Data dictionary | Included with CSV and Parquet exports |
 | Pipeline view, data grid, review, SQL | Working, checked in a browser in light, dark and phone width |
 | Assistant | Loop tested against a local stand-in. Never run against Claude |
 | UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Not started. The sites were blocked in the build environment |
-| Target schema defined up front by the user | Not built. Columns can be renamed one at a time through decisions |
-| Charts, saved queries, command palette, resizable panels | Not built |
-| Word, HTML, XML, images, OCR, SQL dumps, cloud and database sources | Not built. Files are reported as unsupported |
-| Incremental rebuild | Unchanged files are not read again, but tables are rebuilt in full |
-| Thousands of files in one workspace | Not measured |
+| Final format described by the user | Working, tested. Name the columns wanted; the app finds sources, stacks tables and traces back to cells |
+| Charts from query results, saved queries, command palette | Working, checked in a browser |
+| Resizable panels, inline cell editing | Not built |
+| Prose documents, images, OCR, cloud and database sources | Not built. Files are reported as unsupported |
+| Incremental rebuild | Unchanged files are not read or typed again, but tables are rebuilt in full |
+| More than 1,000 files in one workspace | Not measured |
 | Accounts, organisations, encryption at rest | Not built. Single user on one machine |
 | Desktop installer | Not built. Opens in a browser |

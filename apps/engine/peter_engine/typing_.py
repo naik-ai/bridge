@@ -68,56 +68,71 @@ MACROS = [
 ID_NAME = re.compile(r"\b(id|no|number|code|ref|reference|crn|postcode|zip|phone|telephone|sku|account|tailnum)\b")
 
 
+# {v} is the raw value, {k} whether it is present; {d} {m} are both date readings, {p} {c} both number readings.
 METRICS = {
-    "n": "NOT blank_typed(v)",
-    "bool": "lower(trim(v)) IN ('true','false','yes','no','y','n')",
-    "lead0": r"regexp_matches(trim(v), '^0\d')",
-    "big": r"length(regexp_replace(v, '\D', '', 'g')) > 18",
-    "money": r"regexp_matches(v, '[£$€₹¥]|\d,\d{3}|^\(.*\)$')",
+    "n": "{k}",
+    "bool": "lower(trim({v})) IN ('true','false','yes','no','y','n')",
+    "lead0": r"regexp_matches(trim({v}), '^0\d')",
+    "big": r"length(regexp_replace({v}, '\D', '', 'g')) > 18",
+    "money": r"regexp_matches({v}, '[£$€₹¥]|\d,\d{{3}}|^\(.*\)$')",
 }
 NUMBER_METRICS = {
-    "dot": "NOT blank_typed(v) AND num_dot(v) IS NOT NULL",
-    "comma": "NOT blank_typed(v) AND num_comma(v) IS NOT NULL",
-    "frac": "NOT blank_typed(v) AND regexp_matches(num_dot(v), '[.eE]')",
-    "exp": "regexp_matches(num_dot(v), '[eE]')",
+    "dot": "{k} AND {p} IS NOT NULL",
+    "comma": "{k} AND {c} IS NOT NULL",
+    "frac": "{k} AND regexp_matches({p}, '[.eE]')",
+    "exp": "regexp_matches({p}, '[eE]')",
 }
 DATE_METRICS = {
-    "dmy": "NOT blank_typed(v) AND d_dmy(v) IS NOT NULL",
-    "mdy": "NOT blank_typed(v) AND d_mdy(v) IS NOT NULL",
-    "slashed": f"regexp_matches(trim(v), '{SLASHED}')",
-    "timed": "d_dmy(v)::TIME != TIME '00:00:00' OR d_mdy(v)::TIME != TIME '00:00:00'",
+    "dmy": "{k} AND {d} IS NOT NULL",
+    "mdy": "{k} AND {m} IS NOT NULL",
+    "slashed": "regexp_matches(trim({v}), '" + SLASHED.replace("{", "{{").replace("}", "}}") + "')",
+    "timed": "{d}::TIME != TIME '00:00:00' OR {m}::TIME != TIME '00:00:00'",
 }
 SAMPLE = 3000
 
 
-def profile(con, table: str, col: str, rows: int) -> dict:
-    """Count how values convert. Large columns are screened on an even sample, and only the conversions
-    that could apply are then run in full, over distinct values."""
-    groups = [NUMBER_METRICS, DATE_METRICS]
-    if rows > 2 * SAMPLE:
-        s = _count(con, f"SELECT {col} AS v, 1 AS n FROM {table} WHERE _row % {rows // SAMPLE} = 0", groups)
+def profile(con, table: str, cols: list[str], rows: int) -> list[dict]:
+    """Count how each column's values convert. Small tables take one query. Columns of large tables are screened on
+    an even sample, and only the conversions that could apply are then run in full, over distinct values."""
+    if rows <= 2 * SAMPLE:
+        return _count(con, table, cols, "1", [NUMBER_METRICS, DATE_METRICS])
+    out = []
+    for col in cols:
+        s = _count(con, table, [col], "1", [NUMBER_METRICS, DATE_METRICS], f" WHERE _row % {rows // SAMPLE} = 0")[0]
+        groups = [NUMBER_METRICS, DATE_METRICS]
         if s["n"]:
-            groups = [
-                g
-                for g, hits in ((NUMBER_METRICS, max(s["dot"], s["comma"])), (DATE_METRICS, max(s["dmy"], s["mdy"])))
-                if hits >= 0.5 * s["n"]
-            ]
+            hits = (max(s["dot"], s["comma"]), max(s["dmy"], s["mdy"]))
+            groups = [g for g, n in zip(groups, hits) if n >= 0.5 * s["n"]]
             if not groups and s["bool"] < s["n"]:
-                return s
-    return _count(con, f"SELECT {col} AS v, count(*) AS n FROM {table} GROUP BY 1", groups)
+                out.append(s)
+                continue
+        out += _count(con, f"(SELECT {col}, count(*) AS n FROM {table} GROUP BY 1)", [col], "n", groups)
+    return out
 
 
-def _count(con, source: str, groups: list[dict]) -> dict:
-    out = dict.fromkeys([*METRICS, *NUMBER_METRICS, *DATE_METRICS, "scale"], 0)
+def _count(con, source: str, cols: list[str], weight: str, groups: list[dict], where: str = "") -> list[dict]:
     want = dict(METRICS)
     for g in groups:
         want |= g
-    sel = [f"coalesce(sum(n) FILTER ({e}), 0)::BIGINT AS {k}" for k, e in want.items()]
-    if NUMBER_METRICS in groups:
-        sel.append(r"coalesce(max(length(regexp_extract(num_dot(v), '\.(\d+)$', 1))), 0) AS scale")
-        want["scale"] = ""
-    out |= dict(zip(want, con.execute(f"SELECT {', '.join(sel)} FROM ({source})").fetchone()))
-    return out
+    names = [*want, *(["scale"] if NUMBER_METRICS in groups else [])]
+    once, sel = ([] if weight == "1" else [weight]), []
+    for i, c in enumerate(cols):
+        # Each conversion is worked out once here and only counted below.
+        once += [f"{c} AS v{i}", f"NOT blank_typed({c}) AS k{i}"]
+        if NUMBER_METRICS in groups:
+            once += [f"num_dot({c}) AS p{i}", f"num_comma({c}) AS c{i}_"]
+        if DATE_METRICS in groups:
+            once += [f"d_dmy({c}) AS d{i}", f"d_mdy({c}) AS m{i}"]
+        at = dict(v=f"v{i}", k=f"k{i}", p=f"p{i}", c=f"c{i}_", d=f"d{i}", m=f"m{i}")
+        sel += [f"coalesce(sum({weight}) FILTER ({e.format(**at)}), 0)::BIGINT" for e in want.values()]
+        if "scale" in names:
+            sel.append(f"coalesce(max(length(regexp_extract(p{i}, '\\.(\\d+)$', 1))), 0)")
+    if not sel:
+        return []
+    row = con.execute(f"SELECT {', '.join(sel)} FROM (SELECT {', '.join(once)} FROM {source}{where})").fetchone()
+    zero = dict.fromkeys([*METRICS, *NUMBER_METRICS, *DATE_METRICS, "scale"], 0)
+    k = len(names)
+    return [zero | dict(zip(names, row[i * k : (i + 1) * k])) for i in range(len(cols))]
 
 
 THRESHOLD = 0.9

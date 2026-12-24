@@ -309,3 +309,137 @@ def test_postgres(corpus):
         assert fks >= 8
         with pytest.raises(ValueError):
             export.to_postgres(ws, os.environ["PETER_TEST_PG"], "peter_test")
+
+
+def tables_of(con) -> dict[str, tuple]:
+    out = {}
+    for t in query.tables(con):
+        if not t["derived"]:
+            cols = ", ".join(f'"{c["name"]}"' for c in t["columns"])
+            out[t["name"]] = con.execute(f"SELECT {cols} FROM {t['name']} ORDER BY _row").fetchall()
+    return out
+
+
+@pytest.mark.parametrize(
+    "name,body,expected",
+    [
+        (
+            "stock.html",
+            "<h1>x</h1><script>var t='<table>'</script><table><caption>Stock</caption><tr><th>Item<th>Qty</tr>"
+            "<tr><td rowspan=2>Pen &amp; ink<td>3</tr><tr><td>4</tr></table>",
+            [("Pen & ink", 3), ("Pen & ink", 4)],
+        ),
+        ("stock.md", "Hello\n\n| Item | Qty |\n|:--|--:|\n| Pen | 3 |\n| a\\|b | 4 |\n", [("Pen", 3), ("a|b", 4)]),
+        (
+            "stock.xls",
+            "<html><table><tr><th>Item</th><th>Qty</th></tr><tr><td>Pen</td><td>3</td></tr></table>",
+            [("Pen", 3)],
+        ),
+        (
+            "stock.sql",
+            "CREATE TABLE stock (item varchar(9), qty decimal(4,2), PRIMARY KEY (item));\n"
+            "INSERT INTO `stock` VALUES ('O''Neil; (x)',3),('b, c',NULL);\nDROP TABLE stock;\n",
+            [("O'Neil; (x)", 3), ("b, c", None)],
+        ),
+        ("stock.sql", "COPY public.stock (item, qty) FROM stdin;\nPen\t3\n\\N\t4\n\\.\n", [("Pen", 3), (None, 4)]),
+        (
+            "stock.xml",
+            "<r><meta/><item code='a'><qty>3</qty></item><item code='b'><qty>4</qty></item></r>",
+            [("a", 3), ("b", 4)],
+        ),
+    ],
+)
+def test_markup_formats(tmp_path, name, body, expected):
+    _, con = quick(tmp_path, {name: body})
+    assert expected in tables_of(con).values()
+
+
+def test_docx_and_avro(tmp_path):
+    import io
+
+    import fastavro
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    row = lambda *c: "<w:tr>" + "".join(f"<w:tc><w:p><w:r><w:t>{x}</w:t></w:r></w:p></w:tc>" for x in c) + "</w:tr>"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        table = row("City", "People") + row("Leeds", 5) + row("York", 6)
+        z.writestr(
+            "word/document.xml", f'<w:document xmlns:w="{w}"><w:body><w:tbl>{table}</w:tbl></w:body></w:document>'
+        )
+    av = io.BytesIO()
+    schema = {
+        "type": "record",
+        "name": "r",
+        "fields": [{"name": "sensor", "type": "string"}, {"name": "temp", "type": "double"}],
+    }
+    fastavro.writer(av, schema, [{"sensor": "s1", "temp": 1.5}])
+    _, con = quick(tmp_path, {"towns.docx": buf.getvalue(), "readings.avro": av.getvalue()})
+    got = list(tables_of(con).values())
+    assert [("Leeds", 5), ("York", 6)] in got
+    assert any(r[0][0] == "s1" and float(r[0][1]) == 1.5 for r in got)
+
+
+def test_xml_entities_and_gzip_bombs_are_refused(tmp_path):
+    import gzip
+
+    bomb = '<!DOCTYPE x [<!ENTITY a "aaaa">]><r><i>&a;</i><i>&a;</i></r>'
+    ws, con = quick(
+        tmp_path, {"a.csv": "a,b\n1,2\n", "x.xml": bomb, "big.csv.gz": gzip.compress(b"0" * 400_000_000, 9)}
+    )
+    got = {r["path"]: r["reason"] or "" for r in ws.rows("SELECT * FROM sources WHERE status='failed'")}
+    assert "entities" in got["in/x.xml"] and "suspicious size" in got["in/big.csv.gz!big.csv"]
+
+
+def test_tar_gz_and_single_gz(tmp_path):
+    import gzip
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        i = tarfile.TarInfo("../up/pay.csv")
+        i.size = 18
+        t.addfile(i, io.BytesIO(b"Name,Amount\nA,1.5\n"))
+        link = tarfile.TarInfo("link.csv")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        t.addfile(link)
+    ws, con = quick(tmp_path, {"b.tar.gz": buf.getvalue(), "c.csv.gz": gzip.compress(b"City,Pop\nX,1\n")})
+    paths = {r["path"] for r in ws.rows("SELECT path FROM sources WHERE status='parsed'")}
+    assert paths == {"in/b.tar.gz!../up/pay.csv", "in/c.csv.gz!c.csv"}
+
+
+def test_user_defined_output(tmp_path):
+    files = {
+        "a/pay.csv": "Vendor,Paid On,Net Amount\nA,13/01/2024,5.50\n",
+        "b/orders.csv": "Firm,Order Total,Colour,Shape,Size\nB,7.25,red,round,big\n",
+    }
+    ws, con = quick(tmp_path, files)
+    s = query.suggest_output(ws, ["Vendor", "paid on", "Total"])
+    by = {t["table"]: t["matches"] for t in s["tables"]}
+    pay, orders = next(t for t in by if "pay" in t), next(t for t in by if "order" in t)
+    assert by[pay]["vendor"]["how"] in ("known name", "heading in the files")
+    assert by[orders]["total"] == {"column": "order_total", "how": "guess"}
+    assert by[pay]["total"] == {"column": "net_amount", "how": "guess"}
+    con.close()
+    spec = {
+        "columns": ["Vendor", "Total", "Note"],
+        "sources": {
+            pay: {"Vendor": by[pay]["vendor"]["column"], "Total": "net_amount"},
+            orders: {"Vendor": "firm", "Total": "order_total"},
+        },
+    }
+    d = ws.decide("output", "Final list", spec)
+    before = ws.latest_build()["summary"]["content_hash"]
+    build.update(ws)
+    con = query.connect(ws)
+    rows = con.execute("SELECT vendor, total::DOUBLE, note, _id FROM final_list ORDER BY 1").fetchall()
+    assert [r[:3] for r in rows] == [("A", 5.5, None), ("B", 7.25, None)]
+    t = query.trace(ws, con, "final_list", rows[1][3])
+    assert t["file"].endswith("orders.csv") and {v["column"]: v["source_value"] for v in t["values"]}["total"] == "7.25"
+    assert any(r["kind"] == "output" and "note" in r["why"] for r in query.reviews(ws))
+    con.close()
+    ws.resolve(d, "revoke")
+    assert build.update(ws)["content_hash"] == before
+    with pytest.raises(ValueError):
+        ws.decide("output", "x", {"columns": ["a", "A"], "sources": {pay: {}}})

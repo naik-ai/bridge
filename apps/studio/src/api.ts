@@ -1,5 +1,5 @@
 export type Column = { name: string; type: string };
-export type Table = { name: string; rows: number; derived: boolean; columns: Column[] };
+export type Table = { name: string; rows: number; derived: boolean; output: boolean; columns: Column[] };
 export type Mapping = { source_column: string; target_column: string; how: string; source_type: string; format: string };
 export type Layout = {
   layout: string; dataset: string; kind: string; files: number; records: number; loaded: number; held: number;
@@ -12,6 +12,7 @@ export type Relationship = {
 export type FileRow = { id: number; path: string; status: string; reason: string | null; size: number };
 export type Graph = {
   layouts: Layout[]; tables: Table[]; relationships: Relationship[]; files: FileRow[];
+  outputs: { name: string; col: string; source_table: string; source_column: string | null }[];
   rejected: { reason: string; rows: number }[];
 };
 export type Option = { label: string; kind: string; key: string; value: unknown };
@@ -60,3 +61,9 @@ export function upload(files: File[]) {
 
 export const num = (n: number | undefined | null) => (n ?? 0).toLocaleString('en-GB');
 export const plural = (n: number, one: string, many = `${one}s`) => `${num(n)} ${n === 1 ? one : many}`;
+
+export type Suggestion = {
+  columns: string[];
+  tables: { table: string; rows: number; columns: string[]; matches: Record<string, { column: string; how: string }> }[];
+};
+export type SavedQuery = { name: string; sql: string };

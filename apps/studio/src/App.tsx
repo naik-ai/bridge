@@ -1,17 +1,20 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Database, FolderPlus, HelpCircle, MessageSquare, Play, Upload, Workflow, SquareTerminal } from 'lucide-react';
+import { Database, FolderPlus, HelpCircle, MessageSquare, Play, Upload, TableProperties, Workflow, SquareTerminal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { type Graph, type Review, type State, get, num, plural, post, upload } from './api';
 import { Chat } from './Chat';
 import { DataView } from './DataView';
+import { OutputsView } from './OutputsView';
+import { Palette } from './Palette';
 import { Pipeline } from './Pipeline';
 import { QueryView } from './QueryView';
 import { ReviewView } from './ReviewView';
 
-type View = 'pipeline' | 'data' | 'review' | 'query';
+type View = 'pipeline' | 'data' | 'outputs' | 'review' | 'query';
 const VIEWS = [
   { id: 'pipeline', label: 'Pipeline', icon: Workflow },
   { id: 'data', label: 'Data', icon: Database },
+  { id: 'outputs', label: 'Outputs', icon: TableProperties },
   { id: 'review', label: 'Review', icon: HelpCircle },
   { id: 'query', label: 'Query', icon: SquareTerminal },
 ] as const;
@@ -38,6 +41,13 @@ export function App() {
     if (wasRunning.current && s && !s.job.running) void qc.invalidateQueries();
     wasRunning.current = Boolean(s?.job.running);
   }, [s, qc]);
+
+  const [palette, setPalette] = useState(false);
+  useEffect(() => {
+    const f = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setPalette((p) => !p); } };
+    window.addEventListener('keydown', f);
+    return () => window.removeEventListener('keydown', f);
+  }, []);
 
   const build = async () => {
     await post('/api/build');
@@ -97,11 +107,19 @@ export function App() {
           ) : graph.error ? <p className="empty">{graph.error.message}</p> : !graph.data ? <p className="empty">Loading…</p>
             : view === 'pipeline' ? <Pipeline graph={graph.data} reviews={reviews.data ?? []} onOpen={(t) => { setTable(t); setView('data'); }} />
             : view === 'data' ? <DataView key={s?.built_at} version={s?.built_at ?? ''} tables={graph.data.tables} table={table} onTable={setTable} />
+            : view === 'outputs' ? <OutputsView graph={graph.data} onOpen={(t) => { setTable(t); setView('data'); }} />
             : view === 'review' ? <ReviewView reviews={reviews.data ?? []} />
             : <QueryView tables={graph.data.tables} />}
         </main>
         {chat && <Chat agent={s?.agent} onClose={() => setChat(false)} />}
       </div>
+      {palette && <Palette onClose={() => setPalette(false)} items={[
+        ...VIEWS.map((v) => ({ label: `Go to ${v.label}`, run: () => setView(v.id) })),
+        { label: 'Add data', run: () => setAdding(true) },
+        { label: s?.stale ? 'Apply changes' : 'Rebuild', run: () => void build() },
+        { label: chat ? 'Hide assistant' : 'Show assistant', run: () => setChat(!chat) },
+        ...(graph.data?.tables ?? []).map((t) => ({ label: `Open ${t.name}`, hint: `${num(t.rows)} rows`, run: () => { setTable(t.name); setView('data'); } })),
+      ]} />}
       {adding && <AddDialog onClose={() => setAdding(false)} onAdd={added} />}
     </div>
   );

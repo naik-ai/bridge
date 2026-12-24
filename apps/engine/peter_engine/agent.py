@@ -94,6 +94,15 @@ def tools(ws: Workspace) -> list:
             con.close()
 
     @beta_tool
+    def match_columns(columns: list[str]) -> str:
+        """Match the column names a person wants in their final table to the columns that were found.
+
+        Args:
+            columns: The wanted column names, in order.
+        """
+        return _clip(query.suggest_output(ws, columns))
+
+    @beta_tool
     def propose_decision(kind: str, key: str, value_json: str, reason: str) -> str:
         """Propose a processing decision for the person to approve. Nothing changes until they do.
 
@@ -101,8 +110,12 @@ def tools(ws: Workspace) -> list:
         with kind "map_column", key "<layout id>|<lowercase source heading>" (or "*|<heading>" for every layout) and
         the target column name as the value.
 
+        When the person describes the final table they want, use kind "output": key is the table name and value is
+        {"columns": [...], "sources": {"<table>": {"<output column>": "<source column>"}}}. Several source tables are
+        stacked. Call match_columns first to see what each table can supply, and check any match marked "guess".
+
         Args:
-            kind: One of map_column, merge_families, date_order, org_match, org_split, overlap.
+            kind: One of map_column, merge_families, date_order, org_match, org_split, overlap, output.
             key: The decision key.
             value_json: The value as JSON, for example "\\"dmy\\"" or "true".
             reason: One or two sentences of evidence, shown to the person.
@@ -110,7 +123,7 @@ def tools(ws: Workspace) -> list:
         n = ws.decide(kind, key, json.loads(value_json), author="agent", note=reason, status="proposed")
         return f"Proposal {n} is waiting for approval."
 
-    return [overview, layouts, run_sql, open_questions, trace_row, propose_decision]
+    return [overview, layouts, run_sql, open_questions, trace_row, match_columns, propose_decision]
 
 
 def available() -> tuple[bool, str]:

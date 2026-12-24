@@ -226,6 +226,11 @@ def read_json(path: Path, ext: str) -> list[Grid]:
                 doc = json.load(f)
     except (json.JSONDecodeError, RecursionError) as e:
         raise Unreadable(f"Invalid JSON: {e}") from e
+    return from_doc(doc, "json")
+
+
+def from_doc(doc: Any, kind: str) -> list[Grid]:
+    """Nested records -> one grid per list, linked to its parent row."""
     order: list[str] = []
     recs: dict[str, list[tuple[int | None, dict]]] = {}
     parents: dict[str, str | None] = {}
@@ -259,9 +264,9 @@ def read_json(path: Path, ext: str) -> list[Grid]:
         add("", None, None, doc)
     elif isinstance(doc, list) and doc and all(isinstance(x, list) for x in doc):
         rows = [[text(c) for c in r] for r in doc]
-        return [Grid("", "json", rows, list(range(1, len(rows) + 1)))]
+        return [Grid("", kind, rows, list(range(1, len(rows) + 1)))]
     else:
-        raise Unreadable("JSON does not contain records", "unsupported")
+        raise Unreadable("File does not contain records", "unsupported")
     out = []
     for name in order:
         keys = list(dict.fromkeys(k for _, o in recs[name] for k in o))
@@ -270,7 +275,7 @@ def read_json(path: Path, ext: str) -> list[Grid]:
         out.append(
             Grid(
                 name,
-                "json",
+                kind,
                 rows,
                 list(range(1, len(rows) + 1)),
                 header=keys,
@@ -337,6 +342,14 @@ READERS = {
     "pdf": read_pdf,
     "parquet": read_parquet,
 }
+MARKUP = {
+    **dict.fromkeys(["html", "htm"], "read_html"),
+    **dict.fromkeys(["md", "markdown"], "read_markdown"),
+    "docx": "read_docx",
+    "xml": "read_xml",
+    "avro": "read_avro",
+    "sql": "read_sql",
+}
 
 
 def sql_str(p: Any) -> str:
@@ -354,7 +367,9 @@ def sniff_ext(path: Path, ext: str) -> str:
     if head.startswith(b"\xd0\xcf\x11\xe0"):
         return "xls"
     if ext in ("xls", "xlsx", "csv") and head.lstrip().lower().startswith((b"<html", b"<!doctype", b"<table")):
-        raise Unreadable(f"File is an HTML page saved as .{ext}", "unsupported")
+        return "html"
+    if ext in ("xls", "xlsx") and head.lstrip().startswith(b"<?xml"):
+        return "xml"
     if ext in ("xls", "xlsx") and b"\0" not in head:
         return "csv"
     return ext
@@ -390,6 +405,10 @@ def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
 
 def read(path: Path, ext: str) -> Iterable[Grid]:
     ext = sniff_ext(path, ext)
+    if ext in MARKUP:
+        from . import markup
+
+        return getattr(markup, MARKUP[ext])(path, ext)
     if ext not in READERS:
         raise Unreadable(f"No reader for .{ext or '(none)'} files yet", "unsupported")
     return READERS[ext](path, ext)

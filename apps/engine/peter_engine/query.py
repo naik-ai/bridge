@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ def dicts(cur: Any) -> list[dict]:
 
 def tables(con: duckdb.DuckDBPyConnection) -> list[dict]:
     out = []
+    made = {n for (n,) in con.execute("SELECT DISTINCT name FROM _meta.outputs").fetchall()}
     for (t,) in con.execute(
         "SELECT table_name FROM information_schema.tables WHERE table_schema='main' ORDER BY 1"
     ).fetchall():
@@ -59,6 +61,7 @@ def tables(con: duckdb.DuckDBPyConnection) -> list[dict]:
                 "name": t,
                 "rows": con.execute(f"SELECT count(*) FROM {q(t)}").fetchone()[0],
                 "derived": t in ("organisations", "organisation_names"),
+                "output": t in made,
                 "columns": [{"name": c, "type": ty} for c, ty in cols if c not in INTERNAL],
             }
         )
@@ -111,6 +114,16 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
     """Follow a database row back to the exact source cells."""
     if table not in {t["name"] for t in tables(con)}:
         raise KeyError(table)
+    made = con.execute("SELECT col, source_table, source_column FROM _meta.outputs WHERE name=?", [table]).fetchall()
+    if made:  # the user's own output: find the discovered table this row came from
+        for origin in dict.fromkeys(t for _, t, _ in made):
+            if con.execute(f"SELECT 1 FROM {q(origin)} WHERE _id=?", [row_id]).fetchone():
+                got = trace(ws, con, origin, row_id)
+                names = [(col, src) for col, t, src in made if t == origin and src]
+                by = {v["column"]: v for v in got["values"]}
+                got["values"] = [{**by[src], "column": col} for col, src in names if src in by]
+                return got | {"table": table}
+        raise KeyError(row_id)
     row = dicts(con.execute(f"SELECT * EXCLUDE (_fp) FROM {q(table)} WHERE _id=?", [row_id]))
     if not row:
         raise KeyError(row_id)
@@ -161,6 +174,46 @@ def _letter(i: int) -> str:
     return s
 
 
+def suggest_output(ws: Workspace, columns: list[str]) -> dict:
+    """Match the column names a user wants to what was found. Guesses are labelled so they can be checked."""
+    from rapidfuzz import fuzz
+
+    from .semantics import LOOKUP, phrase, slug
+
+    wanted = list(dict.fromkeys(slug(c) for c in columns if c.strip()))
+    said = {slug(c): phrase(c) for c in columns if c.strip()}
+    con = connect(ws)
+    try:
+        heads: dict[str, dict[str, str]] = {}
+        for t, src, tgt in con.execute("SELECT dataset, source_column, target_column FROM _meta.mappings").fetchall():
+            heads.setdefault(t, {})[phrase(src)] = tgt
+        out = []
+        for t in tables(con):
+            if t["derived"] or t["output"]:
+                continue
+            have, used, found = [c["name"] for c in t["columns"]], set(), {}
+            money = [c["name"] for c in t["columns"] if c["type"].startswith("DECIMAL")]
+            is_money = lambda w: re.search(r"\b(total|amount|value|cost|price|spend|spent|paid|sum)\b", said[w])
+            rules = [
+                ("same name", lambda w: w if w in have else None),
+                ("known name", lambda w: LOOKUP.get(said[w]) if LOOKUP.get(said[w]) in have else None),
+                ("heading in the files", lambda w: heads.get(t["name"], {}).get(said[w])),
+                ("guess", lambda w: max(have, key=lambda c: fuzz.token_set_ratio(said[w], phrase(c)), default=None)),
+                ("guess", lambda w: money[0] if len(money) == 1 and is_money(w) else None),
+            ]
+            for i, (how, rule) in enumerate(rules):
+                for w in wanted:
+                    c = None if w in found else rule(w)
+                    if c and c not in used and (i != 3 or fuzz.token_set_ratio(said[w], phrase(c)) >= 85):
+                        found[w] = {"column": c, "how": how}
+                        used.add(c)
+            out.append({"table": t["name"], "rows": t["rows"], "columns": have, "matches": found})
+        out.sort(key=lambda x: (-len(x["matches"]), -x["rows"]))
+        return {"columns": wanted, "tables": out}
+    finally:
+        con.close()
+
+
 def graph(ws: Workspace) -> dict:
     """The pipeline as it actually ran: folders -> layouts -> tables, plus links between tables."""
     con = connect(ws)
@@ -184,6 +237,9 @@ def graph(ws: Workspace) -> dict:
         return {
             "layouts": lay,
             "tables": tables(con),
+            "outputs": dicts(
+                con.execute("SELECT name, col, source_table, source_column FROM _meta.outputs ORDER BY name, position")
+            ),
             "relationships": dicts(con.execute("SELECT * FROM _meta.relationships")),
             "files": dicts(con.execute("SELECT * FROM _meta.files ORDER BY path")),
             "rejected": dicts(con.execute("SELECT reason, count(*) AS rows FROM _meta.rejected_rows GROUP BY 1")),
