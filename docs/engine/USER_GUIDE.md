@@ -36,7 +36,7 @@ Ctrl or ⌘ + K opens a list of every command and table.
 | Possibly the same kind of data | The tables stay apart |
 | Same meaning? | The columns stay apart |
 | Treat near-identical spellings as one organisation? | The names stay apart |
-| A column for each period | The table stays as it is. Say yes to also get one row for each month or year |
+| A column for each period or organisation | The table stays as it is. Say yes to also get one row for each month, year or supplier |
 
 ## Good to know
 
@@ -52,5 +52,5 @@ Ctrl or ⌘ + K opens a list of every command and table.
 
 ## Not read
 
-Handwriting, running text in documents, .doc and .msg files, the outlines on maps, and pages that a browser has to draw. Files
-like these are listed with the reason. A table laid out sideways, or with a column for each supplier, is loaded as it stands.
+Handwriting, running text in documents, the outlines on maps, and pages that a browser has to draw. Files
+like these are listed with the reason. A table laid out sideways is loaded as it stands.

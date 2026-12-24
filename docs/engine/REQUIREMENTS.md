@@ -16,17 +16,18 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | § | Requirement | State | Evidence, or what is not there |
 |---|---|---|---|
 | 1 | Understand unfamiliar files without instructions | Verified | 309 files the engine had not met, from 14 packages: no row lost, 3 questions, 4 errors in what was read (see STATUS) |
-| 2 | CSV, TSV, XLS, XLSX, XLSM, XLSB, JSON, JSONL | Verified | Cell by cell: 34 million CSV cells, 784 workbooks |
+| 2 | CSV, TSV, XLS, XLSX, XLSM, XLSB, JSON, JSONL | Verified | Cell by cell: 63 million CSV cells, 784 workbooks |
 | 2 | Parquet, Avro, XML, HTML, Markdown, SQL dumps, dBase, GeoJSON, SQLite, DuckDB, ODS | Tested | `test_docx_and_avro`, `test_markup_formats`, `test_dbase_tables`, `test_mail_attachments_and_database_files`. dBase: 24,761 cells agree with another reader |
 | 2 | PDF, scanned PDF, images | Verified | Section 6 |
-| 2 | Word | Partial | Tables in .docx. Not .doc, and running text is not turned into fields |
+| 2 | Word | Partial | Tables in .docx and .doc (`test_old_word_documents_and_protected_files`). Running text is not turned into fields |
 | 2 | Plain text | Partial | Tables, including columns lined up with spaces. Prose is reported as unsupported |
 | 2 | ZIP, nested archives, tar, gzip | Tested | `test_tar_gz_and_single_gz`, `test_zip_bomb_and_hostile_names` |
 | 2 | Local folders, recurring imports | Tested | `test_folder_keeps_up_with_changes` |
 | 2 | Object storage, PostgreSQL, MySQL as sources | Tested | Against real servers in CI |
 | 2 | Google Drive, OneDrive, SharePoint | Simulated | `test_cloud_drives`. Needs accounts to try |
-| 2 | SQL Server, mailbox (IMAP) | Partial | Written, never run |
-| 2 | Email attachments (.eml) | Tested | .msg and mbox are not read |
+| 2 | SQL Server | Partial | Written, never run |
+| 2 | Mailbox (IMAP) | Tested | `test_mailbox`, against a real server in CI |
+| 2 | Email attachments (.eml, .msg, mbox) | Tested | 43 real Outlook messages opened. `test_messages_inside_outlook_messages` |
 | 2 | External APIs | Partial | JSON at a web address. No sign-in, paging by link only |
 | 2 | Nothing silently discarded | Verified | A build fails unless every non-empty row is a record, held back or set aside with a reason |
 | 3 | File kinds, periods, identifiers, repeated structure, duplicates, outliers, unsupported content | Tested | Shown in Sources, Review and the pipeline |
@@ -79,7 +80,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 29 | Backup and restore | Tested | `test_backup_and_restore` |
 | 29 | Encryption at rest | Missing | Relies on the disk's own encryption |
 | 30 | Whole lifecycle works for each feature | Partial | Follows from the lines above |
-| 31, 32 | Records and reports | Partial | This file, STATUS and the user guide. The final report is missing |
+| 31, 32 | Records and reports | Partial | This file, STATUS with its readiness table, and the user guide |
 
 ## Phase 2
 
@@ -87,10 +88,10 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 |---|---|---|---|
 | 1 | This document | Done | |
 | 2 | At least 90% fewer questions | Verified | 985 to 9 on the first council set. On 484 unseen files: 4 urgent, 22 that can wait |
-| 2 | No repeated question after a decision | Tested | `test_number_columns_are_one_question_and_stay_answered` |
+| 2 | No repeated question after a decision | Tested | `test_an_answer_about_two_columns_holds_for_later_layouts` and others. None asked again in 8 deliveries of real files |
 | 2 | Entity precision of at least 99.5% | Verified | 99.53% and 99.71%. Without looking up differences in the register: 99.09% and 99.04% |
 | 3 | Tell urgent uncertainty from uncertainty that can wait | Tested | Questions are marked now, later or for undo |
-| 4 | Whole company register against real suppliers | Partial | Loaded and used. The full table of match kinds is not reported |
+| 4 | Whole company register against real suppliers | Verified | 15,243 spellings by kind of match, in STATUS |
 | 5 | Contracts Finder joined to the rest | Tested | Payments are linked to contracts only as possible |
 | 6 | Unseen councils | Verified once | First unaided run on 6 unseen councils: 45 of 58 columns. 56 of 58 after work, so they no longer count as unseen |
 | 7 | 20 source files checked record by record | Partial | 1,383 CSV files checked cell by cell by program. No set checked by a person |
@@ -100,7 +101,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 10 | Schema from nothing, from an outcome, onto a target | Tested | The target is a list of columns, not a database |
 | 11 | Several AI providers and local models; works without | Simulated | `test_other_assistants_use_the_same_tools` |
 | 12 | What AI adds, measured | Blocked | Needs a key and a budget |
-| 13 | Improvement on the next month and on changed layouts, measured | Partial | Behaviour tested, no measured series |
+| 13 | Improvement on the next month and on changed layouts, measured | Verified | Decisions over four deliveries: 5, 3, 0, 1 and 10, 8, 6, 3 |
 | 14 | What changed between runs | Tested | `test_what_changed_since_the_last_build` |
 | 15 | Pages drawn by scripts in a browser | Missing | Reported, not read |
 | 16 | Every export opened again and compared | Tested | Also done on every export the user makes |
@@ -111,4 +112,4 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 21 | 10,000 files, 25 million records | Tested | 100 million not tried |
 | 22 | The final folder challenge | Partial | Two draws of unseen files, 909 in all, no row lost, loaded into PostgreSQL. Second draw, first run: 4 urgent questions for 484 files. No answer key for its tables and links; the assistant's part needs a key |
 | 23 | Reviewable work, one record | Done | Pull request 2 |
-| 24 | Final report | Missing | |
+| 24 | Final report | Partial | Readiness table in STATUS. The product is not finished, so neither is the report |

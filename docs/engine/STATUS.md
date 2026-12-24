@@ -14,7 +14,7 @@ uv run peter serve                         # one person: http://localhost:8765
 uv run peter organisation HOME NAME EMAIL  # several people: prints a link for the owner
 uv run peter share HOME
 uv run peter backup HOME COPY.zip           # and: peter restore COPY.zip HOME
-uv run pytest                              # set PETER_TEST_PG and PETER_TEST_MYSQL to include real servers
+uv run pytest                              # PETER_TEST_PG, PETER_TEST_MYSQL and PETER_TEST_MAIL include real servers
 ```
 
 The assistant is optional: `ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart`.
@@ -59,10 +59,31 @@ What the first runs got wrong:
 
 Loaded into PostgreSQL, the second draw gives 256 tables, each with a primary key, in 12 s. Links it found by itself include
 penalty charge numbers, school numbers and traffic signal references. No answer key exists for these files, so the share of
-correct tables and links is not known. Known to fall short: seven yearly lists of school agency spending have a column for
-each supplier and stay seven tables, and stations named only in a heading each get a table of their own.
+correct tables and links is not known. Known to fall short: stations named only in a
+heading each get a table of their own.
 
-Not loaded, each with its reason: the outlines of maps (their attributes are), documents and PDFs without a table, .doc files.
+One question covers all tables with a column for each month, year or supplier. Seven yearly lists of school agency spending
+with 66 to 128 columns become one table of 6,084 payments that way. Checked against the files: six years agree in number
+and sum. In the seventh the check itself had skipped a payment of £715 without a school's name, which the table holds.
+
+Not loaded, each with its reason: the outlines of maps (their attributes are), and documents
+and PDFs without a table.
+
+## Learning: files that arrive in four deliveries
+
+Each list's files are sorted by the date in their names and handed over a quarter at a time. After each delivery every open
+question gets its first answer. These are the decisions a person would have made:
+
+| | 1st | 2nd | 3rd | 4th | Asked again |
+|---|---|---|---|---|---|
+| Council payments, 244 files | 5 | 3 | 0 | 1 | 0 |
+| Folder challenge, second draw, 400 files | 10 | 8 | 6 | 3 | 0 |
+| The same before the changes below | 14 | 8 | 10 | 4 | 0 |
+
+The first try showed two faults. An answer about two similar column names held for one layout only, so the next delivery
+asked again. The question about a column for each period stayed open after it was answered. Both are fixed. A list whose
+change of layout a person approved is now joined again when it changes no more than that; each time is listed and can be
+undone. Giving the first answer every time is a simplification: a person would sometimes say no.
 
 ## Reading: every cell against another reader
 
@@ -86,6 +107,9 @@ Cells that hold text in a column of numbers are listed as unreadable and count a
 | 14 packages | 3 values wrong (the calling codes "76,77" read as 76.77). Dots that mean "missing" listed as unreadable (1,355). 65 rows of a one-column list left out. Prices of two indexes in one table with nothing to say which is which |
 
 Workbooks: 1,203,565 of 1,203,569 cells in 784 files (`evals/workbooks.py`). dBase: 24,761 of 24,761 cells in 33 files.
+Word 97 to 2003 documents: compared with LibreOffice on 38 of Apache POI's test files that hold tables, 28 agree in every
+cell. The others differ by a space, by tables inside tables or text boxes that LibreOffice lists twice, or are damaged.
+Of 1,192 Office files made to break readers, none crashed or hung the engine.
 Cell comments: 189 of 189 in 322 workbooks. Documents (`evals/documents.py`): all ruled, borderless and photographed tables, 22 of 23 scans.
 
 ## Understanding
@@ -104,6 +128,23 @@ Merges are judged by the company numbers that buyers published. The first figure
 second does not count a difference as an error where the register shows that a buyer gave the wrong number: one name, one
 company that ever had it, and one of the two buyers gave that company. The engine's merges are the same in both.
 The low share of names merged is deliberate: the rest are shown as possible matches, not joined.
+
+The same 15,243 spellings against the whole register of 5,691,195 companies. "Same" means the company whose number the
+buyer gave. A confirmed link is made. A probable one is shown and not used.
+
+| How the buyer wrote the name | Confirmed, same | Confirmed, other | Probable, same | Probable, other | No match |
+|---|---|---|---|---|---|
+| As registered | 10,757 | 0 | 428 | 8 | 50 |
+| Without Ltd, or with another legal form | 0 | 3 | 936 | 3 | 161 |
+| Words left out or added | 2 | 46 | 1 | 68 | 882 |
+| Misspelt or cut short | 0 | 15 | 3 | 23 | 823 |
+| A previous name | 0 | 0 | 238 | 43 | 7 |
+| Another name altogether, or a wrong number | 7 | 88 | 2 | 73 | 576 |
+
+Of 10,918 confirmed links, 98.6% go to the company whose number the buyer gave. In 88 of the 152 others the name is that of
+an unrelated company, so the number may be the mistake. A name that another company used to have was confirmed until this
+table showed that buyers often still mean the other one: 89% right, against 97% for other registered names. It is now only
+probable. Trading names are not in the register. All of this takes a person two questions, both of which can wait.
 
 ## Speed
 
@@ -142,6 +183,26 @@ Fields covered: public spending, procurement, company registers, retail sales, w
 stock prices, air travel, health and survival studies, education, crime, sport, energy and weather, maps.
 No real accounting ledgers, invoices, manufacturing or human resources files were found under an open licence.
 
+## Readiness
+
+| Area | State | What stands in the way |
+|---|---|---|
+| Reading files and keeping every row | Ready | Handwriting, map outlines and pages drawn by scripts are listed, not read |
+| Grouping, columns, links | Ready for supervised use | No answer key for unseen files, so accuracy there is not known |
+| Supplier names | Ready | 42 to 45% of the names of one company are joined; the rest are suggested |
+| Questions and learning | Ready | 4 urgent questions for 484 unseen files |
+| Exports, PostgreSQL | Ready | |
+| Tracing, undo, backup | Ready | |
+| Accounts and roles | Ready for a trusted network | No outside security review. Encryption relies on the disk |
+| Folders, databases, object storage, mailboxes | Ready | SQL Server never run |
+| Google Drive, Microsoft 365 | Simulated | Test accounts |
+| Assistant | Simulated | Key and budget |
+| Installers | Work, unsigned | Certificates |
+| Cloud deployment | Held | The owner's go-ahead |
+
+Since phase 2 began, on the first council set of 138 files: 985 questions became 9. New since then: the folder challenge, the
+measured learning, the tables of supplier matches, mailboxes, Outlook and .doc files, accounts and roles, and installers.
+
 ## Needs the owner
 
 | What | For |
@@ -153,6 +214,6 @@ No real accounting ledgers, invoices, manufacturing or human resources files wer
 
 ## Next
 
-1. Tables with a column for each supplier or station, transposed tables, map outlines and .doc files.
-2. An answer key for tables and links on unseen data, and measures for file classification and for learning over months.
-3. The final report.
+1. Tables laid out sideways, stations named only in a heading, map outlines.
+2. An answer key for tables and links on unseen data, and a measure for file classification.
+3. 100 million records.
