@@ -85,9 +85,15 @@ def unique_names(names: list[str]) -> list[str]:
 
 
 def find(
-    rows: list[list[str | None]], src: list[int], meta: dict[str, Any], total_rows: int, last_src: int
+    rows: list[list[str | None]],
+    src: list[int],
+    meta: dict[str, Any],
+    total_rows: int,
+    last_src: int,
+    filled: set[int] = frozenset(),
 ) -> list[Region]:
-    """`rows` is the whole grid, or its head when the grid is very large."""
+    """`rows` is the whole grid, or its head when the grid is very large. Then `filled` says which columns hold
+    anything at all: a sensor may report its first value years into the file."""
     width = max((len(r) for r in rows), default=0)
     if not width:
         return []
@@ -111,7 +117,14 @@ def find(
             _block(rows, src, a, b, cols, merged, regions, context)
     if not whole and regions:
         regions = regions[:1]  # very large grids hold one table
-        regions[0].last = last_src
+        one = regions[0]
+        one.last = last_src
+        head = rows[src.index(one.header_row)] if one.header_row else [None] * width
+        names = dict(zip(one.cols, one.names))
+        one.cols = sorted(filled | set(one.cols))
+        one.names = unique_names([names.get(c) or (head[c] or "").strip() for c in one.cols])
+        if not one.header_row:
+            one.names = [f"column {i + 1}" for i in range(len(one.cols))]
     for i, r in enumerate(regions):
         r.idx = i
     return regions
@@ -150,7 +163,28 @@ def _split_columns(block: list[list], width: int) -> list[list[int]]:
         top = next((r for r in block if any(r[c] for c in g)), None)
         if len(g) < 2 or top is None or not _header_like(top, g):
             return [everything]
-    return groups
+    out = [groups[0]]
+    for g in groups[1:]:
+        if _goes_on(block, out[-1], g):
+            out[-1] = out[-1] + g
+        else:
+            out.append(g)
+    return out
+
+
+def _goes_on(block: list[list], left: list[int], right: list[int]) -> bool:
+    """Whether what follows an empty column is the rest of the same table: numbers on the very same rows, under
+    headings of their own, with nothing beside them that says what they are numbers of."""
+    rows = lambda g: [i for i, r in enumerate(block) if any(r[c] for c in g)]
+    at = rows(right)
+    if at != rows(left):
+        return False
+    head = block[at[0]]
+    names = [phrase(head[c] or "") for c in right]
+    if set(names) & {phrase(head[c] or "") for c in left}:
+        return False
+    body = [r[c] for i in at[1:] for r in [block[i]] for c in right if r[c]]
+    return bool(body) and sum(bool(NUMERIC.match(x)) for x in body) >= 0.95 * len(body)
 
 
 def _block(

@@ -131,6 +131,8 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
     r = row[0]
     part = dicts(con.execute("SELECT * FROM _meta.parts WHERE part=?", [r["_part"]]))[0]
     maps = dicts(con.execute("SELECT * FROM _meta.mappings WHERE layout=? ORDER BY grid_column", [part["layout"]]))
+    for m, at in zip(maps, part.get("grid_columns") or []):
+        m["grid_column"] = at  # files with the same headings may keep them in other places
     raw = dicts(
         con.execute(
             f"SELECT * FROM '{sql_str(ws.root / 'grids' / (part['grid'] + '.parquet'))}' WHERE _row=?", [r["_row"]]

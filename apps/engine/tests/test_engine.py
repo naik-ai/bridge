@@ -1581,3 +1581,51 @@ def test_next_years_months_do_not_make_another_table(tmp_path):
     )
     _, con = quick(tmp_path, {f"waste {y}.csv": of(y) for y in (12, 13, 14)})
     assert con.execute("SELECT count(DISTINCT dataset) FROM _meta.parts").fetchone() == (1,)
+
+
+def test_a_column_that_fills_up_late_belongs_to_the_table(tmp_path):
+    rows = "".join(f"{i},{i % 7},{'' if i < 100_000 else i / 4},\n" for i in range(100_500))
+    _, con = quick(tmp_path, {"sensor.csv": rows})
+    ds = only(con)
+    assert con.execute(f"SELECT count(column_3), max(column_3)::DOUBLE FROM {ds}").fetchone() == (500, 100_499 / 4)
+
+
+def test_an_empty_column_inside_a_table(tmp_path):
+    rows = "".join(f"{5400 + i},School {i},,{300 + i},{20 + i}\n" for i in range(12))
+    other = "Name,Shade,,Name,Size\n" + "".join(f"A{i},red,,B{i},{i}\n" for i in range(12))
+    shifted = "Code,School,1st choice,2nd choice\n" + "".join(f"{i},Yard {i},{i * 3},{i * 5}\n" for i in range(1, 12))
+    files = {
+        "choices.csv": "Code,School,,1st choice,2nd choice\n" + rows,
+        "two.csv": other,
+        "more choices.csv": shifted,
+    }
+    ws, con = quick(tmp_path, files)
+    parts = dict(con.execute("SELECT file, count(*) FROM _meta.parts GROUP BY 1").fetchall())
+    assert parts == {"in/choices.csv": 1, "in/two.csv": 2, "in/more choices.csv": 1}
+    # Both files have one layout, and each value is traced to where its own file keeps it.
+    ((ds, layouts),) = con.execute(
+        "SELECT dataset, count(DISTINCT layout) FROM _meta.parts WHERE file LIKE '%choices%' GROUP BY 1"
+    ).fetchall()
+    assert layouts == 1
+    for (rid,) in con.execute(f"SELECT _id FROM {ds} WHERE _row = 3").fetchall():
+        for v in query.trace(ws, con, ds, rid)["values"]:
+            assert str(v["source_value"]) == str(v["value"]).split(".")[0], v
+
+
+def test_two_sensors_with_one_clock_are_not_copies(tmp_path):
+    of = lambda k: (
+        "Hour,Site type,Reading\n" + "".join(f"{h},road,{h * k if h % 19 == k else ''}\n" for h in range(1, 200))
+    )
+    _, con = quick(tmp_path, {"north.csv": of(3), "south.csv": of(5)})
+    assert con.execute(f"SELECT count(*) FROM {only(con)}").fetchone() == (398,)
+    assert not con.execute("SELECT 1 FROM _meta.reviews WHERE kind = 'overlap'").fetchall()
+
+
+def test_no_links_through_months_or_columns_without_a_name(tmp_path):
+    months = [f"{m} {y}" for y in (2023, 2024) for m in ("Winter", "Spring", "Summer", "Autumn")]
+    files = {
+        "plans.csv": "Period,Plans\n" + "".join(f"{m},{i * 7}\n" for i, m in enumerate(months)),
+        "loans.csv": "Month,Age band,Loans\n" + "".join(f"{m},{a},{i}\n" for i, m in enumerate(months) for a in "ABC"),
+    }
+    _, con = quick(tmp_path, files)
+    assert con.execute("SELECT count(*) FROM _meta.relationships").fetchone() == (0,)

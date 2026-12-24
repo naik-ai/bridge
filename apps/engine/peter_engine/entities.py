@@ -569,6 +569,10 @@ def _points(column: str, tag: str, table: str) -> bool:
     return bool(set(said) & {naming.singular(w) for w in naming.words(table)})
 
 
+NAMELESS = re.compile(r"column_\d+(_\d+)?")
+PERIODS = {"month", "period", "year", "quarter", "week", "day", "financial_year"}
+
+
 def relationships(b: Builder) -> None:
     """Foreign keys: explicit from nesting or resolved ids, inferred from value containment."""
     from .build import q
@@ -623,6 +627,8 @@ def relationships(b: Builder) -> None:
             if kd == ds or b.columns[ds][c] != b.columns[kd][kc]:
                 continue
             is_int = b.columns[ds][c] == "BIGINT"
+            if NAMELESS.fullmatch(c) or NAMELESS.fullmatch(kc) or {c, kc} & PERIODS:
+                continue  # nothing says what the column holds, and rows of one month are not about the same thing
             named = naming.agree(c, tag[ds], kd, kc, tag[kd])
             if is_int and not named:
                 continue  # small integers overlap by accident

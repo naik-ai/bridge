@@ -432,7 +432,12 @@ class Builder:
                 src_no = t.column("_row").to_pylist()
                 last = self.con.execute(f"SELECT max(_row) FROM '{readers.sql_str(g['file'])}'").fetchone()[0]
                 rows = [list(r) for r in data]
-                found = regions.find(rows, src_no, meta, g["nrows"], last)
+                used = set()
+                if not full:
+                    ask = ", ".join(f"count(c{i})" for i in range(g["ncols"]))
+                    row = self.con.execute(f"SELECT {ask} FROM '{readers.sql_str(g['file'])}'").fetchone()
+                    used = {i for i, n in enumerate(row) if n}
+                found = regions.find(rows, src_no, meta, g["nrows"], last, used)
                 pos = {n: i for i, n in enumerate(src_no)}
                 header_cells = {r.idx: [rows[pos[r.header_row]][c] for c in r.cols] for r in found if r.header_row}
             before = len(self.parts)
@@ -688,9 +693,7 @@ class Builder:
                 forced = self._successor(f, groups, fams, decided)
             if forced:
                 leader[f] = forced
-            elif (
-                g and s >= self._enough(a, fams[g][0], shared) and len(shared) >= min(3, len(a.keys)) and tell >= need
-            ):
+            elif g and s >= self._enough(a, fams[g][0], shared) and len(shared) >= min(3, len(a.keys)) and tell >= need:
                 leader[f] = g
             elif same:
                 leader[f] = same[0]
@@ -1168,7 +1171,8 @@ class Builder:
         if ds in self.kinds_of or ds in self.folders or any("source_list" in p.keys for p in parts):
             return
         named = {p.id: p.grid["sheet"] if p.grid["kind"] in NESTED else _called(p) for p in parts}
-        if len({n for n in named.values() if n}) < 2:
+        bare = len(parts) > 1 and all("no_header" in p.region.issues for p in parts)
+        if len({n for n in named.values() if n}) < 2 and not bare:
             return
         for p in parts:
             stem = Path(p.source["path"].split("!")[-1]).stem
@@ -1458,6 +1462,8 @@ class Builder:
                     inside = (by[new].grid["kind"] in PRINTED,) * 2
                     if not inside[0]:
                         old, new, inside = new, old, (True, True)
+                if not choice and not any(inside) and self._same_frame(ds, old, new):
+                    continue
                 if not choice and any(inside):  # every record is in the other file, so holding it loses nothing
                     drop, keep = (new, old) if inside[0] else (old, new)
                     if all(inside) and by[drop].grid["kind"] not in PRINTED and by[keep].grid["kind"] in PRINTED:
@@ -1528,6 +1534,19 @@ class Builder:
                     self.con.execute(f"DELETE FROM {q(ds)} WHERE {w}")
             if not moved:
                 break
+
+    def _same_frame(self, ds: str, a: str, b: str) -> bool:
+        """Two instruments that report every hour have all their hours in common. If the records that two files share
+        leave a column empty which the others fill, in both files, they share a calendar and not its readings."""
+        cols = [k for k in self.columns[ds] if k != "source_folder"]
+        filled = ", ".join(f"avg(({q(k)} IS NOT NULL)::INT)" for k in cols)
+        both, *apart = self.con.execute(
+            f"SELECT n < 2, if(n = 2, '', _part), {filled} FROM (SELECT *, count(DISTINCT _part) OVER "
+            f"(PARTITION BY _fp) AS n FROM {q(ds)} WHERE _part IN ('{a}', '{b}')) GROUP BY 1, 2 ORDER BY 1, 2"
+        ).fetchall()
+        return len(apart) == 2 and any(
+            x < 0.01 and min(y, z) > 0.05 for x, y, z in zip(both[2:], *(p[2:] for p in apart))
+        )
 
     def _snapshots(self, ds: str, by: dict[str, Part], pairs: list[tuple], rows: dict[str, int]) -> None:
         """Two cases that need no answer. One list saved in two formats is one list. And a register published again and
@@ -1834,6 +1853,7 @@ class Builder:
                     json.dumps(p.counts, sort_keys=True),
                     " | ".join(p.region.context),
                     p.grid["id"],
+                    p.region.cols,
                 )
             )
         # Independent check against the raw grids: every non-empty source row is a record, kept elsewhere
@@ -1873,7 +1893,7 @@ class Builder:
         self.con.execute(
             "CREATE TABLE _meta.parts(part VARCHAR, file VARCHAR, sheet VARCHAR, kind VARCHAR, dataset "
             "VARCHAR, layout VARCHAR, header_row BIGINT, first_row BIGINT, last_row BIGINT, records BIGINT, "
-            "loaded BIGINT, held BIGINT, row_counts VARCHAR, context VARCHAR, grid VARCHAR)"
+            "loaded BIGINT, held BIGINT, row_counts VARCHAR, context VARCHAR, grid VARCHAR, grid_columns INT[])"
         )
         self.insert("_meta.parts", ledger)
         con.execute(

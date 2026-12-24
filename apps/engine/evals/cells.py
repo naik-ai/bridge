@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import sys
 import tempfile
@@ -42,6 +43,8 @@ def rows_of(f: Path) -> list[list[str]]:
 
 def number(s: str) -> Decimal | None:
     t = re.sub(r"[£$€,\s%]", "", s)
+    if t == "-" and re.search(r"[£$€]", s):
+        return Decimal(0)  # how spreadsheets print nought in an accounting column
     t = f"-{t[1:-1]}" if re.fullmatch(r"\(.*\)", t) else t
     try:
         v = Decimal(t)
@@ -83,6 +86,9 @@ def main() -> None:
             if r["status"] != "parsed":
                 continue
             f = ws.blob(r["sha"])
+            if f.read_bytes()[:4] in (b"PK\x03\x04", b"\xd0\xcf\x11\xe0"):
+                tally["workbooks named .csv, not compared"] += 1
+                continue
             rows = rows_of(f)
             tally["files"] += 1
             if max(map(len, rows)) > readers.WIDEST:  # kept as one record per cell
@@ -113,15 +119,23 @@ def main() -> None:
                 ).fetchall()
             }
             found: dict[int, dict[int, object]] = {}
-            for part, ds, layout in con.execute(
-                "SELECT part, dataset, layout FROM _meta.parts WHERE file=?", [r["path"]]
+            beside: dict[int, list] = {}
+            for n, cells in con.execute(
+                "SELECT source_row, content FROM _meta.rejected_rows WHERE file=? AND reason='beside_table'",
+                [r["path"]],
+            ).fetchall():
+                beside[n] = [c for c in json.loads(cells) if c is not None]
+            for part, ds, layout, places in con.execute(
+                "SELECT part, dataset, layout, grid_columns FROM _meta.parts WHERE file=?", [r["path"]]
             ).fetchall():
                 cols = con.execute(
-                    "SELECT grid_column, target_column FROM _meta.mappings WHERE layout=? AND dataset=?", [layout, ds]
+                    "SELECT target_column FROM _meta.mappings WHERE layout=? AND dataset=? ORDER BY grid_column",
+                    [layout, ds],
                 ).fetchall()
+                cols = [(at, c) for at, (c,) in zip(places, cols, strict=True)]
                 sel = ", ".join(q(c) for _, c in cols)
                 for row in con.execute(f"SELECT _row, _id, {sel} FROM {q(ds)} WHERE _part=?", [part]).fetchall():
-                    found[row[0]] = {i: (v, (row[1], c)) for (i, c), v in zip(cols, row[2:])}
+                    found.setdefault(row[0], {}).update({i: (v, (row[1], c)) for (i, c), v in zip(cols, row[2:])})
             for n, row in enumerate(rows, 1):
                 if not any(c.strip() for c in row):
                     continue
@@ -135,6 +149,10 @@ def main() -> None:
                             tally["right"] += 1
                         elif at in invalid:
                             tally["listed as unreadable"] += 1
+                        elif at is None and n in held:
+                            tally["in a table beside it, held back"] += 1
+                        elif at is None and raw.strip() in (x.strip() for x in beside.get(n, ())):
+                            tally["set aside beside a table"] += 1
                         else:
                             tally["wrong"] += 1
                             wrong.append((r["path"], n, i, raw[:60], str(got)[:60]))
