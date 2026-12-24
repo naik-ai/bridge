@@ -151,6 +151,8 @@ LOOKALIKE = "'\u2010\u2011\u2012\u2013\u2014\u2212\u2018\u2019\u201c\u201d\u00a0
 def _called(p: Part) -> str:
     """The name of a table's sheet or file without its dates and numbers, or nothing if that is all it is."""
     stem = Path(p.source["path"].split("!")[-1]).stem
+    if p.grid["kind"] in NESTED and p.grid["sheet"]:
+        return ""  # a list inside a file has a name of its own, which is compared already
     return semantics.dataset_name([stem], "") or semantics.dataset_name([p.grid["sheet"] or ""], "")
 
 
@@ -580,7 +582,7 @@ class Builder:
                 *([p.id] if headerless and len(sig) < 3 else []),
                 *(
                     []
-                    if p.grid["kind"] in NESTED or any(semantics.telling(semantics.slug(n)) for n in p.region.names)
+                    if any(semantics.telling(semantics.slug(n)) for n in p.region.names)
                     else [_called(p)]  # headings such as x and n are in many lists, so what the file is called counts
                 ),
             )

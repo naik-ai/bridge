@@ -32,7 +32,12 @@ def rows_of(f: Path) -> list[list[str]]:
         widths = Counter(len(r) for r in csv.reader(io.StringIO(text[:200_000], newline=""), delimiter=d) if r)
         width, n = max(widths.items(), key=lambda x: (x[0] > 1, x[1]), default=(1, 0))
         best = max(best, ((width > 1) * n / max(1, widths.total()), d), key=lambda x: x[0])
-    return list(csv.reader(io.StringIO(text, newline=""), delimiter=best[1]))
+    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=best[1]))
+    if best[0] == 0:  # one cell a line: lined up with spaces, if every line then has as many cells
+        spaced = [[c.strip('"') for c in ln.split()] for ln in text.splitlines()]
+        if len({len(r) for r in spaced[1:] if r}) == 1:
+            rows = spaced
+    return rows
 
 
 def number(s: str) -> Decimal | None:

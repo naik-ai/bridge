@@ -1389,3 +1389,16 @@ def test_lists_and_columns_lined_up_with_spaces(tmp_path):
     assert con.execute("SELECT count(*), max(column_1)::DOUBLE FROM residuals").fetchone() == (29, 0.2925)
     assert con.execute("SELECT count(*), sum(education) FROM survey").fetchone() == (29, 884.5)
     assert {t["name"] for t in query.tables(con)} == {"rainfall", "residuals", "survey"}
+
+
+def test_headings_that_leave_out_the_row_names(tmp_path):
+    areas = [("Fife", 10, 1.5), ("Moray", 20, 2.5), ("Angus", 30, 3.5)]
+    (tmp_path / "vote.csv").write_text('"votes" "share"\n' + "".join(f'"{n}" {v} {s}\n' for n, v, s in areas))
+    (tmp_path / "poll.csv").write_text("seats,swing\n" + "".join(f"{n},{v},{s}\n" for n, v, s in areas))
+    ws = Workspace(tmp_path / "ws")
+    for f in ("vote.csv", "poll.csv"):
+        ws.add_path(tmp_path / f)
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT column_1, votes, share::DOUBLE FROM vote ORDER BY _row").fetchall() == areas
+    assert con.execute("SELECT column_1, seats, swing::DOUBLE FROM poll ORDER BY _row").fetchall() == areas

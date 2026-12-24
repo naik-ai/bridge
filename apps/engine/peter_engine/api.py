@@ -173,6 +173,7 @@ def create(root: str | Path, ui: Path | None = None, shared: bool = False) -> Fa
 
     @app.get("/api/state")
     def state():
+        doing = job.state  # looked at first: a build that ends after this line shows as running with its result
         b = ws.latest_build()
         pending = ws.rows("SELECT count(*) AS n FROM sources WHERE status='pending'")[0]["n"]
         stale = b and ws.rows(
@@ -184,7 +185,7 @@ def create(root: str | Path, ui: Path | None = None, shared: bool = False) -> Fa
             {
                 "workspace": "" if shared else str(ws.root),
                 "keep_builds": ws.setting("keep_builds"),
-                "job": job.state,
+                "job": doing,
                 "summary": b and b["summary"],
                 "pending": pending,
                 "built_at": b and b["created_at"],

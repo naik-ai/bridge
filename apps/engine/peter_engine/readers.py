@@ -130,9 +130,14 @@ def _spaced(sample: list[str]) -> bool:
     rows = [r for r in _records(sample, " ") if r]
     if len(rows) < 3:
         return False
-    (width, n), *_ = Counter(map(len, rows)).most_common(1)
+    (width, n), *_ = Counter(map(len, rows[1:])).most_common(1)
     body = [c for r in rows[1:] for c in r]
-    return width > 1 and n >= 0.95 * len(rows) and sum(map(is_value, body)) >= 0.7 * len(body)
+    return (
+        width > 1
+        and width - len(rows[0]) in (0, 1)
+        and n >= 0.95 * (len(rows) - 1)
+        and sum(map(is_value, body)) >= 0.6 * len(body)
+    )
 
 
 def _records(lines: Iterable[str], delim: str) -> Iterator[list[str]]:
@@ -171,7 +176,21 @@ def _python_csv(path: Path, enc: str, delim: str, meta: dict) -> Grid:
             nos.append(i)
     if bad:
         meta = {**meta, "undecodable_rows": bad}
+    if _unnamed_first(rows):
+        rows[0].insert(0, None)
+        meta = {**meta, "unnamed_first": True}
     return Grid("", "csv", rows, nos, meta=meta)
+
+
+def _unnamed_first(rows: list[list[str | None]]) -> bool:
+    """R writes the name of each row in front of it and no heading above them, so every heading would name the column
+    before its own."""
+    head, body = rows[0] if rows else [], [r for r in rows[1:] if any(r)]
+    if len(head) < 1 or len(body) < 2 or not all(head) or any(map(is_value, head)):
+        return False
+    if any(len(r) != len(head) + 1 for r in body) or not any(r[-1] for r in body):
+        return False
+    return len({r[0] for r in body} - {None}) == len(body)
 
 
 # ---- spreadsheets ----------------------------------------------------------
