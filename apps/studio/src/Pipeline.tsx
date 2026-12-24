@@ -3,7 +3,7 @@ import { Background, Controls, type Edge, Handle, MarkerType, type Node, type No
 import '@xyflow/react/dist/style.css';
 import { X } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { type Graph, type Layout, type Review, type Table, num, plural } from './api';
+import { type Graph, type Layout, type Review, type Table, num, plural, waiting } from './api';
 
 type Kind = 'source' | 'layout' | 'table' | 'output';
 type Data = { kind: Kind; title: string; lines: string[]; warn?: string; ref?: string };
@@ -117,14 +117,15 @@ export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; revi
         <aside className="detail narrow"><h2>Not loaded</h2>
           <ul className="plain">{lost.map((f) => <li key={f.id}><b>{f.path}</b><span>{f.reason}</span>{f.status === 'needs_extraction' && f.path.includes('.htm') && <button className="btn" onClick={() => onAsk(`Read the page ${f.path} and turn its main records into a table.`)}>Ask the assistant to read it</button>}</li>)}</ul>
           <h2>Set aside</h2>
-          <ul className="plain">{graph.rejected.map((r) => <li key={r.reason}><span>{plural(r.rows, 'row')}: {r.reason.replace(/_/g, ' ')}</span></li>)}</ul>
-          <p className="muted">{plural(reviews.filter((r) => r.options.length > 0 && !r.decided).length, 'question')} and {plural(reviews.filter((r) => r.options.length === 0).length, 'note')} in Review.</p>
+          <ul className="plain">{graph.rejected.map((r) => <li key={r.reason}><span>{plural(r.rows, 'row')}: {SET_ASIDE[r.reason] ?? r.reason.replace(/_/g, ' ')}</span></li>)}</ul>
+          <p className="muted">{plural(reviews.filter(waiting).length, 'question')} and {plural(reviews.filter((r) => r.options.length === 0).length, 'note')} in Review.</p>
         </aside>
       )}
     </div>
   );
 }
 
+const SET_ASIDE: Record<string, string> = { page_edge: 'printed at the edge of every page', total: 'totals, not records', header: 'headings', repeated_header: 'headings repeated', outside_table: 'titles and notes outside a table', beside_table: 'cells beside a table' };
 const HOW: Record<string, string> = { vocabulary: 'Known name', header: 'Kept as is', decision: 'Your decision' };
 function LayoutDetail({ l }: { l: Layout }) {
   return <>

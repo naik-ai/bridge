@@ -65,6 +65,8 @@ MACROS = [
     f"CREATE OR REPLACE TEMP MACRO d_mdy(x) AS coalesce(try_strptime(trim(x), {_fmts(MDY)}), d_iso(x))",
     r"CREATE OR REPLACE TEMP MACRO d_serial(x) AS CASE WHEN regexp_full_match(trim(x), '[2-6]\d{4}') "
     "THEN (DATE '1899-12-30' + trim(x)::INT)::TIMESTAMP END",
+    # A cell printed as ##### was too narrow for its value, so the value is unknown and says nothing about its column.
+    "CREATE OR REPLACE TEMP MACRO clipped(x) AS regexp_full_match(trim(coalesce(x, '')), '#{3,}')",
     f"CREATE OR REPLACE TEMP MACRO blank(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS})",
     f"CREATE OR REPLACE TEMP MACRO blank_typed(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS_TYPED})",
 ]
@@ -74,6 +76,7 @@ ID_NAME = re.compile(r"\b(id|no|number|code|ref|reference|crn|postcode|zip|phone
 # {v} is the raw value, {k} whether it is present; {d} {m} are both date readings, {p} {c} both number readings.
 METRICS = {
     "n": "{k}",
+    "clipped": "clipped({v})",
     "bool": "lower(trim({v})) IN ('true','false','yes','no','y','n')",
     "lead0": r"regexp_matches(trim({v}), '^0\d')",
     "big": r"length(regexp_replace({v}, '\D', '', 'g')) > 18",
@@ -142,7 +145,7 @@ def _count(con, source: str, cols: list[str], weight: str, groups: list[dict], w
     once, sel = ([] if weight == "1" else [weight]), []
     for i, c in enumerate(cols):
         # Each conversion is worked out once here and only counted below.
-        once += [f"{c} AS v{i}", f"NOT blank_typed({c}) AS k{i}"]
+        once += [f"{c} AS v{i}", f"NOT blank_typed({c}) AND NOT clipped({c}) AS k{i}"]
         if NUMBER_METRICS in groups:
             once += [f"num_dot({c}) AS p{i}", f"num_comma({c}) AS c{i}_"]
         if DATE_METRICS in groups:
@@ -163,11 +166,18 @@ THRESHOLD = 0.9
 
 
 def decide(p: dict, header: str) -> Kind:
+    kind = _decide(p, header)
+    if p.get("clipped") and kind.kind != "text":
+        kind.clean = False  # so each one is listed as a cell that could not be read
+    return kind
+
+
+def _decide(p: dict, header: str) -> Kind:
     n = p["n"]
     if not n:
-        return Kind("empty")
+        return Kind("empty", clean=True)
     if serial := p.get("serial_dates"):
-        rest = decide(p | {"n": n - serial, "serial_dates": 0}, header)
+        rest = _decide(p | {"n": n - serial, "serial_dates": 0}, header)
         if rest.kind in ("date", "timestamp") and rest.fmt != "ambiguous":
             rest.fmt += "+serial"
         return rest

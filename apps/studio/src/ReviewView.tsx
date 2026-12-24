@@ -1,9 +1,11 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDeferredValue, useState } from 'react';
-import { type Decision, type Option, type Review, get, num, plural, post } from './api';
+import { type Decision, type Option, type Review, get, num, plural, post, waiting as open } from './api';
 
-const GROUPS: [string, string[] | null][] = [
-  ['Needs a decision', null],
+const GROUPS: [string, string[] | 'now' | 'later' | 'undo', string?][] = [
+  ['Needs your answer', 'now', 'Until these are answered, some values are missing or a file is held back.'],
+  ['Can wait', 'later', 'The data is complete and usable either way. An answer makes it tidier.'],
+  ['Settled on evidence', 'undo', 'Nothing to do. Undo any that are wrong.'],
   ['Files and layout', ['file', 'sheet_error', 'uncached_formulas', 'encoding', 'pdf_pages', 'no_header', 'mapping_conflict', 'type_conflict', 'beside_table', 'web_page', 'output', 'uneven_rows', 'copies']],
   ['Data quality', []],
 ];
@@ -28,8 +30,8 @@ export function ReviewView({ reviews }: { reviews: Review[] }) {
   };
   const choose = (r: Review, o: Option) => act(post('/api/decisions', { kind: o.kind, key: o.key, value: o.value, note: `${r.title}: ${o.label}` })
     .then(() => setChosen((c) => ({ ...c, [r.id]: o.label }))));
-  const placed = new Set(GROUPS.flatMap(([, k]) => k ?? []));
-  const waiting = reviews.filter((r) => r.options.length > 0 && !r.decided).length;
+  const placed = new Set(GROUPS.flatMap(([, k]) => (typeof k === 'string' ? [] : k)));
+  const waiting = reviews.filter(open).length;
   const proposals = decisions.data?.filter((d) => d.status === 'proposed') ?? [];
   const active = decisions.data?.filter((d) => d.status === 'active') ?? [];
   return (
@@ -40,9 +42,9 @@ export function ReviewView({ reviews }: { reviews: Review[] }) {
         <article key={d.id}><h3>{describe(d)}</h3><p>{d.note}</p>
           <div className="inline"><button className="btn primary" onClick={() => void act(post(`/api/decisions/${d.id}/approve`))}>Approve</button>
             <button className="btn" onClick={() => void act(post(`/api/decisions/${d.id}/reject`))}>Reject</button></div></article>))}</section>}
-      {GROUPS.map(([title, kinds]) => {
-        const items = reviews.filter((r) => (kinds === null ? r.options.length > 0 : r.options.length === 0 && (kinds.length ? kinds.includes(r.kind) : !placed.has(r.kind))));
-        return items.length > 0 && <section key={title}><h2>{title} <small>{items.length}</small></h2>{(all[title] ? items : items.slice(0, 50)).map((r) => (
+      {GROUPS.map(([title, kinds, about]) => {
+        const items = reviews.filter((r) => (typeof kinds === 'string' ? r.options.length > 0 && (r.need || 'later') === kinds : r.options.length === 0 && (kinds.length ? kinds.includes(r.kind) : !placed.has(r.kind))));
+        return items.length > 0 && <section key={title}><h2>{title} <small>{items.length}</small></h2>{about && <p className="muted">{about}</p>}{(all[title] ? items : items.slice(0, 50)).map((r) => (
           <article key={r.id}>
             <h3>{r.title}</h3><p>{r.why}</p>
             <Evidence value={r.evidence} />

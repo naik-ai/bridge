@@ -52,6 +52,39 @@ def test_folder_keeps_up_with_changes(tmp_path):
     assert places.sync(ws, "Exports")["gone"] == ["jan.csv"]
 
 
+def test_what_changed_since_the_last_build(tmp_path):
+    f, ws = tmp_path / "a.csv", Workspace(tmp_path / "ws")
+    f.write_text(CSV)
+    (tmp_path / "other.csv").write_text(CSV.replace("\nR", "\nQ"))
+    ws.add_path(f)
+    ws.add_path(tmp_path / "other.csv")
+    build.update(ws)
+    assert not ws.rows("SELECT 1 FROM changes")
+    # One record edited, one taken out, two added, the rest in another order.
+    rows = CSV.replace("R3,Firm 3,3.50", "R3,Firm 3,33.50").splitlines()
+    f.write_text("\n".join([rows[0], *reversed(rows[2:]), "R9,Firm 9,9.50", "R10,Firm 10,10.50"]) + "\n")
+    ws.add_path(f)
+    build.update(ws)
+    r = json.loads(ws.rows("SELECT report FROM changes")[0]["report"])
+    t = next(t for t in r["tables"] if "examples" in t)
+    assert (t["before"], t["after"], t["added"], t["removed"], t["edited"], t["key"]) == (16, 17, 2, 1, 1, "ref")
+    assert t["examples"][0]["changes"] == [{"column": "amount", "before": "3.50", "after": "33.50"}]
+    assert not t["read_differently"]
+    assert r["files"] == [{"file": "a.csv", "before": 8, "after": 9}]
+    # A new column, and an amount with more decimals, change what is stored but not the records that were there.
+    lines = f.read_text().splitlines()
+    f.write_text(
+        "\n".join([lines[0] + ",Site", *(x + ",North" for x in lines[1:]), "R11,Firm 11,1.12345,South"]) + "\n"
+    )
+    ws.add_path(f)
+    build.update(ws)
+    t = json.loads(ws.rows("SELECT report FROM changes ORDER BY build DESC")[0]["report"])["tables"]
+    t = next(x for x in t if x["columns_added"])
+    assert (t["columns_added"], t["added"], t["removed"], t["edited"], t["read_differently"]) == (["site"], 1, 0, 0, 0)
+    build.update(ws)
+    assert json.loads(ws.rows("SELECT report FROM changes ORDER BY build DESC")[0]["report"])["tables"] == []
+
+
 def test_same_file_added_twice_from_one_path_is_a_new_version(tmp_path):
     f, ws = tmp_path / "a.csv", Workspace(tmp_path / "ws")
     f.write_text(CSV)

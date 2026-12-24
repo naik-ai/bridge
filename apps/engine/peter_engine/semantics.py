@@ -229,16 +229,15 @@ def map_columns(
     keys: list[str] = []
     how: list[str] = []
     conflicts: list[str] = []
-    pays_someone = any(LOOKUP.get(phrase(n)) == "supplier_name" for n in names)
-    no_amount = pays_someone and not any(LOOKUP.get(phrase(n)) in MONEY for n in names)
+    composed = _composed(names, kinds)
+    pays_someone = "supplier_name" in composed.values() or any(LOOKUP.get(phrase(n)) == "supplier_name" for n in names)
     for n, k in zip(names, kinds):
         p = phrase(n)
         choice = decided.get(f"{family}|{p}") or decided.get(f"*|{p}")
         known = LOOKUP.get(p) or next((c for rx, c in VAT_BASIS if rx.search(p)), None)
         if p in ("organisation name", "organization name") and pays_someone:
             known = "publisher_name"  # the supplier has its own column, so this is who is paying
-        if not known and no_amount and p in ("total", "grand total", "total value") and compatible("number", k):
-            known, no_amount = "amount", False  # the only money in a list of who was paid
+        known = known or composed.get(n)
         if not known and not choice:  # "suppllier id" is a misspelling, not a new column
             near = {c for c in CONCEPTS if one_letter_apart(slug(n), c) and compatible(CONCEPTS[c][0], k)}
             if len(near) == 1 and not near & {LOOKUP.get(phrase(x)) for x in names}:
@@ -264,6 +263,43 @@ def map_columns(
     return keys, how, conflicts
 
 
+PARTY = ("supplier", "vendor", "payee", "beneficiary", "creditor", "merchant")
+PARTY_GLUE = {"name", "names", "of", "redacted", "full"}
+SUMS = {"amount", "value", "total"}
+SUM_GLUE = SUMS | set(
+    "payment paid invoice invoiced actual transaction settlement spend expenditure line grand".split()
+)
+
+
+def _composed(names: list[str], kinds: list[str]) -> dict[str, str]:
+    """Headings read by the words they are made of: "Supplier (Beneficiary) Name" is a supplier and "Invoiced Value",
+    where it is the only sum of money in a list of who was paid, is the amount. A column is only taken when no other
+    in the table has that meaning."""
+    said = {LOOKUP.get(phrase(n)) for n in names}
+    words = {n: phrase(n).split() for n in names}
+    party = lambda w: any(w.removesuffix("s") == p or one_letter_apart(w, p) for p in PARTY)
+    out: dict[str, str] = {}
+    if "supplier_name" not in said:
+        who = [
+            n
+            for n, k in zip(names, kinds)
+            if k in ("text", "empty")
+            and any(map(party, words[n]))
+            and all(party(w) or w in PARTY_GLUE for w in words[n])
+        ]
+        if len(who) == 1:
+            out[who[0]] = "supplier_name"
+    if ("supplier_name" in said or out) and not said & set(MONEY):
+        sums = [
+            n
+            for n, k in zip(names, kinds)
+            if compatible("number", k) and k != "empty" and SUMS & {*words[n]} and SUM_GLUE >= {*words[n]}
+        ]
+        if len(sums) == 1:
+            out[sums[0]] = "amount"
+    return out
+
+
 BROKEN = re.compile(r"(?<=[^\W\d_]{3}) (?!(?:of|to|in|no|id|by|on|at|or|is|a|vat|ref)\b)([a-z]{1,2})(?=$|[ /)])")
 
 
@@ -272,7 +308,11 @@ def mend(names: list[str], proper: dict[str, str]) -> list[str]:
     kind, or the vocabulary, shows how they are written; failing that a stray letter or two rejoins its word."""
     out = []
     for n in names:
-        use = proper.get(squeeze(n), n)
+        s = squeeze(n)
+        use = proper.get(s, n)
+        if use == n and len(s) > 8:  # the first letter was printed in the column before
+            whole = {v for k, v in proper.items() if k[1:] == s}
+            use = whole.pop() if len(whole) == 1 else n
         out.append(use if use != n else BROKEN.sub(r"\1", n))
     return out
 
@@ -294,9 +334,10 @@ CLASSIFIED = re.compile(r"(^|_)(department|directorate|expense|service|cost_cent
 OTHER_RECORD = re.compile(
     r"(^|_)(due|quantity|qty|unit_price|contracts?|tender|quote|budget|forecast|outstanding|status|order_date)(_|$)"
 )
-OTHER_FILE = re.compile(
-    r"\b(invoices?|orders?|contracts?|tenders?|quotes?|refunds?|budgets?|forecasts?|cards?|income)\b"
-)
+OTHER_FILE = re.compile(r"\b(orders?|contracts?|tenders?|quotes?|refunds?|budgets?|forecasts?|income)\b")
+INVOICES = re.compile(r"\binvoices?\b")
+CARD_FILE = re.compile(r"\b(cards?|p ?cards?)\b")
+CARD = re.compile(r"(^|_)(mcc|merchant_category\w*|cardholder\w*|card_holder\w*|card_number)(_|$)")
 
 
 def record_kind(kinds: dict[str, str], places: list[str]) -> str | None:
@@ -304,10 +345,17 @@ def record_kind(kinds: dict[str, str], places: list[str]) -> str | None:
     them are needed, and any sign of another kind of record (a contract, an order, an invoice list) rules it out."""
     money = any(k in kinds and compatible("number", kinds[k]) for k in MONEY)
     when = any(_family(t) == "date" or k.endswith("_date") for k, t in kinds.items()) or "period" in kinds
-    if not ("supplier_name" in kinds and money and when and any(map(CLASSIFIED.search, kinds))):
+    sorted_by = any(map(CLASSIFIED.search, kinds)) or any(map(CARD.search, kinds))
+    if not ("supplier_name" in kinds and money and when and sorted_by):
         return None
-    if any(map(OTHER_RECORD.search, kinds)) or any(OTHER_FILE.search(phrase(p)) for p in places):
+    most = lambda rx: 2 * sum(bool(rx.search(phrase(p))) for p in places) > len(places)
+    other = [k for k in kinds if OTHER_RECORD.search(k) and not (k == "contract" and "payment_date" in kinds)]
+    if other or most(OTHER_FILE):
         return None
+    if any(map(CARD.search, kinds)) or most(CARD_FILE):
+        return "card_transactions"
+    if most(INVOICES) and "payment_date" not in kinds:
+        return None  # what was billed, which may not have been paid
     return "supplier_payments"
 
 
@@ -332,10 +380,21 @@ MONTHS = (
 ).split()
 
 
+PLAIN = set(
+    "over from and the for all with new final data file copy sheet table report reports list published publish csv xls "
+    "xlsx pdf monthly quarterly annual weekly ommitted omitted city council borough".split()
+)
+
+
 def dataset_name(candidates: list[str], fallback: str) -> str:
     words: Counter = Counter()
     for c in candidates:
         w = [x for x in re.split(r"[^a-z]+", phrase(c).lower()) if len(x) > 1 and x not in MONTHS]
+        while w and w[0] in PLAIN:
+            w.pop(0)
+        w = [x for x in w if len(x) > 2 or x in ("hr", "it")]
+        while w and w[-1] in PLAIN:
+            w.pop()
         if w:
             words["_".join(w[-3:])] += 1
     return words.most_common(1)[0][0] if words else fallback

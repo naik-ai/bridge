@@ -19,7 +19,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import contracts, entities, quality, readers, regions, register, semantics, typing_
+from . import changes, contracts, entities, quality, readers, regions, register, semantics, typing_
 from .store import Workspace, now
 from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
 
@@ -28,6 +28,7 @@ MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
 RESERVED = ("organisations", "organisation_names", "registered_companies", "possible_payment_contracts")
 NESTED = ("json", "xml", "avro", "sql")  # each list or table inside the file has its own meaning
+PRINTED = ("pdf", "image")
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 NAMED_MONTH = re.compile(
     r"(?<![a-z])(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\W_]*((?:20)?\d\d)(?!\d)", re.I
@@ -35,7 +36,8 @@ NAMED_MONTH = re.compile(
 # What a question is for. URGENT: until it is answered some values are missing or a file is held back. DONE: already
 # settled on evidence, and can be undone. Anything else can wait: the data is complete and correct either way.
 URGENT = {"overlap", "date_order", "output"}
-DONE = {"same_kind", "same_layout"}
+DONE = {"same_kind", "same_layout", "one_date"}
+DATE_FIRST = ("payment_date", "date", "posting_date", "transaction_date")
 GATHERED = {  # note kinds that can occur once per name or file -> title when there are many
     "org_ambiguous": "{n} names are used with several company numbers",
     "registry_ambiguous": "{n} names fit several registered companies",
@@ -81,6 +83,7 @@ class Part:
     counts: dict[str, int] = field(default_factory=dict)
     held: str = ""
     date_source: dict[str, str] = field(default_factory=dict)
+    says: dict[str, str] = field(default_factory=dict)  # columns with one value for the whole table
 
     @property
     def path(self) -> str:
@@ -223,7 +226,19 @@ class Builder:
             self.con.close()
             tmp.unlink(missing_ok=True)
             raise
+        self.progress("Comparing with the last build")
+        before = self.ws.latest_build()
+        report = None
+        if before and Path(before["path"]).exists():
+            try:
+                report = changes.compare(str(before["path"]), str(self.ws.root / "builds" / name))
+            except duckdb.Error as e:  # a build made by an older version of the engine may lack what is compared
+                self.progress(f"The last build could not be compared: {e}")
         with self.ws.db() as c:
+            if report:
+                c.execute(
+                    "INSERT OR REPLACE INTO changes VALUES(?,?,?)", (name, before["created_at"], json.dumps(report))
+                )
             c.execute(
                 "INSERT INTO builds(created_at,file,summary) VALUES(?,?,?)", (now(), name, json.dumps(self.summary))
             )
@@ -440,10 +455,20 @@ class Builder:
             p.kinds = [p.kinds[i] for i in real]
             if p.region.cols:
                 keep.append(p)
+        keep = self._settings(keep)
         self.parts = keep
         kept = {p.id for p in keep}
         for u in self.unplaced:
             u["parts"] = [p for p in u["parts"] if p.id in kept]
+
+    def _settings(self, parts: list[Part]) -> list[Part]:
+        """A few cells without headings, in a workbook that also holds a real table, are the settings or notes of a
+        report. They are kept with the rows outside tables rather than becoming tables of their own."""
+        biggest: dict[str, int] = defaultdict(int)
+        for p in parts:
+            biggest[p.grid["sha"]] = max(biggest[p.grid["sha"]], p.counts.get("record", 0))
+        few = lambda p: p.counts.get("record", 0) <= 3 and "no_header" in p.region.issues
+        return [p for p in parts if not (few(p) and biggest[p.grid["sha"]] >= 20)]
 
     # ---- 3. layouts and datasets -------------------------------------------
     def group(self) -> None:
@@ -572,6 +597,7 @@ class Builder:
                 "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved'"
             ).fetchall()
         }
+        self.kinds_of: set[str] = set()  # tables whose records were recognised for what they record
         self.folders: set[str] = set()  # tables that mix publishers, so each row says which folder it came from
         lists = Counter(
             s.split(".")[-1] for s in {p.grid["sheet"] or "" for p in self.parts if p.grid["kind"] in NESTED}
@@ -608,6 +634,8 @@ class Builder:
             self.datasets[name] = parts
             for p in parts:
                 p.dataset = name
+            if means[lead]:
+                self.kinds_of.add(name)
             if means[lead] and len({_folder(p) for p in parts}) > 1 and "source_folder" not in parts[0].keys:
                 self.folders.add(name)
         self._equivalents()
@@ -840,6 +868,7 @@ class Builder:
                                                 m.keys[at], m.how[at] = use, "spelling"
                                     break
                                 self._ask_same(ds, x, y, fams, fa, fb, "Their names differ by one letter.")
+            self._one_date(ds, parts, fams)
             for role in ("date", "number", "reference"):
                 holds: dict[str, list[str]] = defaultdict(list)  # column -> layouts where it is the only one
                 for f, p in fams.items():
@@ -878,6 +907,39 @@ class Builder:
                     [dict(label=f"Use one column, {k}", kind="same_role", key=key, value=k) for k in names]
                     + [dict(label="Keep separate", kind="same_role", key=key, value="separate")],
                 )
+
+    def _one_date(self, ds: str, parts: list[Part], fams: dict[str, Part]) -> None:
+        """Lists of payments date each one differently: when it was paid, posted or certified. They go in one column to
+        sort and filter by, with a second that says which date it is, so nothing is claimed that the files do not say."""
+        if ds not in self.kinds_of or self.dec["same_role"].get(f"{ds}|date"):
+            return
+        main = {}
+        for f, p in fams.items():
+            dates = [k for k, t in p.kind_map.items() if semantics._family(t) == "date"]
+            first = [k for k in DATE_FIRST if k in dates]
+            if first or len(dates) == 1:
+                main[f] = first[0] if first else dates[0]
+        if len(set(main.values())) < 2 or any("date" in fams[f].keys and k != "date" for f, k in main.items()):
+            return
+        named = {f: fams[f].region.names[fams[f].keys.index(k)] for f, k in main.items()}
+        for m in parts:
+            if k := main.get(m.family):
+                i = m.keys.index(k)
+                m.keys, m.how = [*m.keys], [*m.how]
+                m.keys[i], m.how[i] = "date", "main date"
+                m.says["date_type"] = " ".join(named[m.family].split()).capitalize()
+                m.date_source = {"date" if x == k else x: v for x, v in m.date_source.items()}
+        self.review(
+            "one_date",
+            ds,
+            f"Dates of different kinds share a column in {ds}",
+            "Each file gives one main date for a payment, and they are not all the same kind. The date is in date and "
+            "date_type says which kind it is.",
+            "Nothing. Filter by date_type where the difference matters.",
+            sum(m.counts.get("record", 0) for m in parts if m.family in main),
+            sorted({f"{named[f]}: {fams[f].grid['where']}" for f in main}),
+            [dict(label="Keep them in separate columns", kind="same_role", key=f"{ds}|date", value="separate")],
+        )
 
     def _ask_same(self, ds: str, a: str, b: str, fams: dict, fa: str, fb: str, why: str) -> None:
         x, y = sorted((a, b))
@@ -926,6 +988,8 @@ class Builder:
                         "Check whether these are really the same column.",
                         evidence=sorted(got),
                     )
+            said = {k: "VARCHAR" for p in parts for k in p.says}
+            types |= {k: t for k, t in said.items() if k not in types}
             if ds in self.folders:
                 types = {"source_folder": "VARCHAR"} | types
             self.columns[ds] = types
@@ -947,6 +1011,8 @@ class Builder:
                         raw = f"c{p.region.cols[i]}"
                         same = f"translate({e}, {LOOKALIKE})" if t == "VARCHAR" else f"({e})::VARCHAR"
                         vals.append(f"coalesce({same}, {raw}, '')")
+                    elif k in p.says:
+                        exprs.append(f"'{readers.sql_str(p.says[k])}' AS {q(k)}")
                     elif k == "source_folder" and ds in self.folders:
                         exprs.append(f"'{readers.sql_str(_folder(p))}' AS source_folder")
                     else:
@@ -975,7 +1041,7 @@ class Builder:
 
     def _cell_issues(self, ds: str, p: Part, types: dict[str, str]) -> None:
         for k, c, kd in zip(p.keys, p.region.cols, p.kinds):
-            if types[k] == "VARCHAR" or kd.clean or kd.kind == "empty":
+            if types[k] == "VARCHAR" or (kd.clean and kd.kind != "text"):
                 continue
             self.con.execute(
                 f"INSERT INTO _meta.cell_issues SELECT '{ds}', md5('{p.id}:' || _row), '{k}', c{c}, '{types[k]}' "
@@ -1084,9 +1150,17 @@ class Builder:
                 if choice == "both" or by[old].held or by[new].held:
                     continue
                 inside = common == rows[new], common == rows[old]
+                if not any(inside) and not choice and self._printed_copy(ds, by[old], by[new]):
+                    inside = (by[new].grid["kind"] in PRINTED,) * 2
+                    if not inside[0]:
+                        old, new, inside = new, old, (True, True)
                 if not choice and any(inside):  # every record is in the other file, so holding it loses nothing
                     drop, keep = (new, old) if inside[0] else (old, new)
-                    if all(inside) and len(by[drop].keys) > len(by[keep].keys):
+                    if all(inside) and by[drop].grid["kind"] not in PRINTED and by[keep].grid["kind"] in PRINTED:
+                        drop, keep = keep, drop  # a printed list cuts long texts off
+                    elif all(inside) and by[keep].grid["kind"] in PRINTED:
+                        pass
+                    elif all(inside) and len(by[drop].keys) > len(by[keep].keys):
                         drop, keep = keep, drop  # the fuller of two equal lists stays
                     self.copies.append((by[drop], by[keep], rows[drop]))
                 else:
@@ -1150,6 +1224,29 @@ class Builder:
                     self.con.execute(f"DELETE FROM {q(ds)} WHERE {w}")
             if not moved:
                 break
+
+    def _printed_copy(self, ds: str, a: Part, b: Part) -> bool:
+        """A PDF of a list that is here as data too. Texts may be cut off to fit the page, so what decides is that every
+        date, number and reference is the same, record for record."""
+        if (a.grid["kind"] in PRINTED) == (b.grid["kind"] in PRINTED):
+            return False
+        firm = [
+            k
+            for k in a.keys
+            if k in b.keys
+            and (semantics.REFERENCE.search(k) or semantics._family(a.kind_map[k]) or semantics._family(b.kind_map[k]))
+        ]
+        if len(firm) < 3:
+            return False
+        cells = ", ".join(f"upper(regexp_replace({q(k)}::VARCHAR, '\\s', '', 'g'))" for k in firm)
+        distinct = ", ".join(f"count(DISTINCT {q(k)})" for k in firm)
+        n, *varied = self.con.execute(f"SELECT count(*), {distinct} FROM {q(ds)} WHERE _part='{a.id}'").fetchone()
+        if sum(v > 1 for v in varied) < 3 or n != b.counts.get("record", 0):
+            return False
+        side = lambda p: f"SELECT hash({cells}) h, count(*) n FROM {q(ds)} WHERE _part='{p.id}' GROUP BY 1"
+        return not self.con.execute(
+            f"SELECT 1 FROM ({side(a)}) x FULL JOIN ({side(b)}) y USING (h) WHERE x.n IS DISTINCT FROM y.n LIMIT 1"
+        ).fetchone()
 
     def _twins(self, ds: str, by: dict[str, Part], seen: set[str], rows: dict[str, int]) -> list[tuple[str, str, int]]:
         """One list published twice in different forms, such as a PDF beside a CSV with a column more. Same folder, as

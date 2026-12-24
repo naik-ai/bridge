@@ -18,7 +18,7 @@ export type Graph = {
 export type Option = { label: string; kind: string; key: string; value: unknown };
 export type Review = {
   id: string; kind: string; title: string; why: string; recommend: string; affected: number;
-  evidence: unknown; options: Option[]; decided: boolean;
+  evidence: unknown; options: Option[]; decided: boolean; need?: '' | 'now' | 'later' | 'undo';
 };
 export type Decision = {
   id: number; kind: string; key: string; value: string; status: string; author: string; note: string | null; created_at: string;
@@ -61,6 +61,21 @@ export function upload(files: File[]) {
 
 export const num = (n: number | undefined | null) => (n ?? 0).toLocaleString('en-GB');
 export const plural = (n: number, one: string, many = `${one}s`) => `${num(n)} ${n === 1 ? one : many}`;
+
+export type Place = {
+  name: string; kind: string; spec: Record<string, string>; synced_at: string | null;
+  report: null | { new: number; updated: number; unchanged: number; duplicate: number; already_known: number; failed: number; problems: { item: string; reason: string }[]; gone: string[] };
+};
+export type Changes = null | {
+  since: string; files: { file: string; before: number | null; after: number | null }[]; questions: { new: string[]; gone: string[] };
+  tables: {
+    table: string; before: number; after: number; state: 'new' | 'gone' | 'changed'; added?: number; removed?: number; edited?: number; read_differently?: number;
+    columns_added?: string[]; columns_gone?: string[]; types?: { column: string; before: string; after: string }[]; key?: string;
+    examples?: { id: string; file: string; key: string; changes: { column: string; before: string | null; after: string | null }[] }[];
+  }[];
+};
+/** Questions still open. One that was settled on evidence can be undone, so it is not waiting for anyone. */
+export const waiting = (r: Review) => r.options.length > 0 && !r.decided && r.need !== 'undo';
 
 export type Suggestion = {
   columns: string[];

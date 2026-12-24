@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Database, FolderPlus, HelpCircle, MessageSquare, Play, Upload, TableProperties, Workflow, SquareTerminal } from 'lucide-react';
+import { Database, Files, FolderPlus, HelpCircle, MessageSquare, Play, Upload, TableProperties, Workflow, SquareTerminal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { type Graph, type Review, type State, get, num, plural, post, upload } from './api';
+import { type Graph, type Review, type State, get, num, plural, post, upload, waiting } from './api';
 import { Chat } from './Chat';
 import { DataView } from './DataView';
 import { OutputsView } from './OutputsView';
@@ -9,10 +9,12 @@ import { Palette } from './Palette';
 import { Pipeline } from './Pipeline';
 import { QueryView } from './QueryView';
 import { ReviewView } from './ReviewView';
+import { SourcesView } from './SourcesView';
 
-type View = 'pipeline' | 'data' | 'outputs' | 'review' | 'query';
+type View = 'pipeline' | 'sources' | 'data' | 'outputs' | 'review' | 'query';
 const VIEWS = [
   { id: 'pipeline', label: 'Pipeline', icon: Workflow },
+  { id: 'sources', label: 'Sources', icon: Files },
   { id: 'data', label: 'Data', icon: Database },
   { id: 'outputs', label: 'Outputs', icon: TableProperties },
   { id: 'review', label: 'Review', icon: HelpCircle },
@@ -35,7 +37,7 @@ export function App() {
   const built = Boolean(s?.summary);
   const graph = useQuery({ queryKey: ['graph', s?.built_at], queryFn: () => get<Graph>('/api/graph'), enabled: built });
   const reviews = useQuery({ queryKey: ['reviews', s?.built_at], queryFn: () => get<Review[]>('/api/reviews'), enabled: built });
-  const open = reviews.data?.filter((r) => r.options.length > 0 && !r.decided).length ?? 0;
+  const open = reviews.data?.filter(waiting).length ?? 0;
 
   const wasRunning = useRef(false);
   useEffect(() => {
@@ -58,9 +60,10 @@ export function App() {
     try {
       const r = await work;
       setAdding(false);
-      setNotice(`${plural(r.new ?? 0, 'new file')} added, ${num((r.duplicate ?? 0) + (r.already_known ?? 0))} already here` +
+      setNotice(`${plural((r.new ?? 0) - (r.updated ?? 0), 'new file')} added, ${num((r.duplicate ?? 0) + (r.already_known ?? 0))} already here` +
+        (r.updated ? `, ${num(r.updated)} updated` : '') +
         (r.failed ? `, ${num(r.failed)} could not be read` : ''));
-      if (r.new) await build();
+      if (r.new || r.updated) await build();
       else await qc.invalidateQueries({ queryKey: ['state'] });
       return undefined;
     } catch (e) { return (e as Error).message; }
@@ -99,7 +102,8 @@ export function App() {
       )}
       <div className="body">
         <main>
-          {!built ? (
+          {view === 'sources' ? <SourcesView files={graph.data?.files ?? []} busy={Boolean(s?.job.running)} onAdd={() => setAdding(true)} onChanged={build} />
+          : !built ? (
             state.isLoading ? <p className="empty">Loading…</p> : (
               <div className="empty">
                 <h1>Add a folder of files</h1>

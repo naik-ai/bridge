@@ -219,6 +219,12 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
     def start_build():
         return ok({"started": job.start()})
 
+    @app.get("/api/changes")
+    def changes():
+        b = ws.latest_build()
+        found = ws.rows("SELECT since, report FROM changes WHERE build=?", Path(b["path"]).name) if b else []
+        return ok({"since": found[0]["since"]} | json.loads(found[0]["report"]) if found else None)
+
     @app.get("/api/graph")
     def graph():
         return ok(query.graph(ws))

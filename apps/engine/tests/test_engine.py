@@ -825,24 +825,83 @@ def test_two_versions_are_one_question_for_the_whole_folder(tmp_path):
     assert not [r for r in query.reviews(ws) if r["kind"] == "overlap"]
 
 
-def test_date_columns_are_one_question_and_stay_answered(tmp_path):
+def test_dates_of_different_kinds_share_a_column_that_says_which(tmp_path):
     row = "".join(f"Firm {i} Ltd,Roads,{i + 12}/01/2025,{i}00\n" for i in range(1, 9))
-    heads = {"a": "Payment Date", "b": "Posting Date", "c": "Invoice Date"}
+    heads = {"a": "Payment Date", "b": "Posting Date", "c": "Certified Date"}
     files = {
         f"{k}/x.csv": f"Supplier,Department,{d},Amount\n{row.replace('Firm', 'Firm ' + k)}" for k, d in heads.items()
     }
     ws, con = quick(tmp_path, {k: v for k, v in files.items() if k != "c/x.csv"})
+    count = "SELECT date_type, count(date) FROM supplier_payments GROUP BY 1 ORDER BY 1"
+    assert con.execute(count).fetchall() == [("Payment date", 8), ("Posting date", 8)]
+    con.close()
+    (r,) = [r for r in query.reviews(ws) if r["kind"] == "one_date"]
+    assert r["need"] == "undo"
+    (tmp_path / "in" / "c").mkdir()
+    (tmp_path / "in" / "c" / "x.csv").write_text(files["c/x.csv"])
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    con = query.connect(ws)
+    assert ("Certified date", 8) in con.execute(count).fetchall()
+    con.close()
+    o = r["options"][0]
+    ws.decide(o["kind"], o["key"], o["value"])
+    build.update(ws)
+    con = query.connect(ws)
+    each = "SELECT count(payment_date), count(posting_date), count(certified_date) FROM supplier_payments"
+    assert con.execute(each).fetchone() == (8, 8, 8)
+
+
+def test_number_columns_are_one_question_and_stay_answered(tmp_path):
+    row = "".join(f"Firm {i} Ltd,Roads,{i + 12}/01/2025,{i}00,X{i}\n" for i in range(1, 9))
+    heads = {"a": "Transaction Ref", "b": "Invoice Ref", "c": "Batch Ref"}
+    files = {
+        f"{k}/x.csv": f"Supplier,Department,Payment Date,Amount,{d}\n{row.replace('Firm', 'Firm ' + k)}"
+        for k, d in heads.items()
+    }
+    # Enough other columns differ that nothing else puts the references together.
+    ws, con = quick(tmp_path, {k: v for k, v in files.items() if k != "c/x.csv"})
     (r,) = [r for r in query.reviews(ws) if r["kind"] == "equivalent"]
     con.close()
-    o = next(o for o in r["options"] if o["value"] == "payment_date")
+    o = next(o for o in r["options"] if o["value"] == "transaction_ref")
     ws.decide(o["kind"], o["key"], o["value"])
     (tmp_path / "in" / "c").mkdir()
     (tmp_path / "in" / "c" / "x.csv").write_text(files["c/x.csv"])
     ws.add_path(tmp_path / "in")
     build.update(ws)
     con = query.connect(ws)
-    assert con.execute("SELECT count(payment_date) FROM supplier_payments").fetchone() == (24,)
+    assert con.execute("SELECT count(transaction_ref) FROM supplier_payments").fetchone() == (24,)
     assert not [r for r in query.reviews(ws) if r["kind"] == "equivalent"]
+
+
+def test_headings_are_read_by_their_words(tmp_path):
+    body = lambda h: h + "\n" + "".join(f"Firm {i},Roads,{i + 12}/01/2025,{i}00.50\n" for i in range(1, 9))
+    _, con = quick(
+        tmp_path,
+        {
+            "a/over 500 report.csv": body("Supplier (Beneficiary) Name,Department,Payment Date,Invoiced Value"),
+            "b/published list.csv": body("Benificiary Name,Service Area,Posting Date,Actual Value"),
+            "c/Invoices and credits.csv": body("Vendor Names,Directorate,Payment Date,Total Amount").replace(
+                "Firm", "Yard"
+            ),
+            # Billed, not paid, and a value that is not a sum of money paid: neither is a list of payments.
+            "d/invoices.csv": body("Supplier,Department,Invoice Date,Invoiced Value").replace("Firm", "Shop"),
+            "e/ratings.csv": body("Supplier Type,Department,Payment Date,Lifetime Value"),
+        },
+    )
+    got = con.execute("SELECT count(*), sum(amount), count(supplier_name) FROM supplier_payments").fetchone()
+    assert got == (24, Decimal("10812"), 24)
+
+
+def test_clipped_cells_do_not_turn_a_date_column_into_text(tmp_path):
+    rows = [f"Firm {i},{i + 12}/01/2025,{i}00" for i in range(1, 9)] + ["Firm 9,########,900"]
+    more = [f"Firm {i},######,{i}00" for i in range(1, 9)]
+    head = "Supplier,Payment Date,Amount\n"
+    ws, con = quick(tmp_path, {"a.csv": head + "\n".join(rows), "b.csv": head + "\n".join(more)})
+    assert con.execute(f"SELECT count(*), count(payment_date), typeof(max(payment_date)) FROM {only(con)}").fetchone() == (
+        17, 8, "DATE",
+    )  # fmt: skip
+    assert con.execute("SELECT count(*) FROM _meta.cell_issues WHERE col='payment_date'").fetchone() == (9,)
 
 
 def test_misspelt_heading_and_long_codes(tmp_path):
