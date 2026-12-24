@@ -1518,3 +1518,66 @@ def test_backup_and_restore(tmp_path):
     ):
         with pytest.raises(FileExistsError):
             work()
+
+
+def test_area_codes_are_not_numbers(tmp_path):
+    rows = "".join(f"E0101{i:04},{i}E-3\n" for i in range(1, 30))
+    _, con = quick(tmp_path, {"areas.csv": "lsoa,share\n" + rows})
+    assert con.execute("SELECT lsoa, share::DOUBLE FROM areas ORDER BY _row LIMIT 1").fetchone() == ("E01010001", 0.001)
+
+
+def test_dated_copies_of_a_register_leave_the_latest(tmp_path):
+    line = lambda i, state: f"L{i:03},The Crown {i},{state}\n"
+    head = "Licence,Premises,State of licence\n"
+    of = lambda n: "".join(line(i, "lapsed" if i <= n else "current") for i in range(40))
+    files = {f"in/Licences {d}.csv": head + of(n) for n, d in enumerate(["01-02-2024", "01-05-2024", "01-08-2024"])}
+    ws, con = quick(tmp_path, files)
+    state = "SELECT count(*), count(*) FILTER (state_of_licence = 'lapsed') FROM licences"
+    assert con.execute(state).fetchone() == (40, 3)
+    assert con.execute("SELECT count(*) FROM _meta.held_rows").fetchone() == (80,)
+    (ask,) = [r for r in query.reviews(ws) if r["options"]]
+    assert ask["need"] == "undo"
+    con.close()
+    o = ask["options"][0]
+    ws.decide(o["kind"], o["key"], o["value"])
+    build.update(ws)
+    assert query.connect(ws).execute(state).fetchone()[0] == 120
+
+
+def test_places_on_a_map_are_told_apart_by_file(tmp_path):
+    at = lambda what: (
+        "Name,Easting,Northing,Ward\n" + "".join(f"{what} {i},{4300 + i},{3400 + i},W{i}\n" for i in range(9))
+    )
+    _, con = quick(tmp_path, {"Museums.csv": at("Museum"), "Salt bins.csv": at("Bin")})
+    names = {t for (t,) in con.execute("SELECT DISTINCT dataset FROM _meta.parts").fetchall()}
+    assert names == {"museums", "salt_bins"}
+
+
+def test_a_file_the_engine_exported_can_come_back(tmp_path):
+    rows = "".join(f"Firm {i} Ltd,org{i},{i}/01/2025,{i * 10}.50\n" for i in range(1, 13))
+    _, con = quick(tmp_path, {"back.csv": "supplier_name,supplier_org_id,payment_date,amount\n" + rows})
+    got = con.execute(
+        f"SELECT supplier_org_id_in_file, supplier_org_id FROM {only(con)} ORDER BY _row LIMIT 1"
+    ).fetchone()
+    assert got[0] == "org1" and got[1]
+
+
+def test_years_that_repeat_only_in_part_are_all_kept(tmp_path):
+    of = lambda y: "".join(
+        f"School {i},{100 + i + (y if i < k else 0)}\n" for i in range(20) for k in [2 if y != 2022 else 20]
+    )
+    files = {f"Places {y}.csv": "School,Places offered\n" + of(y) for y in (2022, 2023, 2024)}
+    _, con = quick(tmp_path, files)
+    assert con.execute(f"SELECT count(*) FROM {only(con)}").fetchone() == (60,)
+
+
+def test_next_years_months_do_not_make_another_table(tmp_path):
+    months = ["Apr", "May", "Jun", "Jul", "Aug", "Sep"]
+    of = lambda y: (
+        "Directorate,Bin type,Waste type,"
+        + ",".join(f"{m} {y}" for m in months)
+        + "\n"
+        + "".join(f"D{i},Bin {i},Paper," + ",".join(str(i * y + j) for j in range(6)) + "\n" for i in range(2, 12))
+    )
+    _, con = quick(tmp_path, {f"waste {y}.csv": of(y) for y in (12, 13, 14)})
+    assert con.execute("SELECT count(DISTINCT dataset) FROM _meta.parts").fetchone() == (1,)

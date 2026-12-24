@@ -204,11 +204,16 @@ def read_docx(path: Path, ext: str) -> list[Grid]:
 
 
 # ---- records ---------------------------------------------------------------
+ABOUT_A_MAP = {"Esri", "idinfo", "dataIdInfo", "mdDateSt", "identificationInfo", "GEMINI_Metadata"}
+
+
 def read_xml(path: Path, ext: str) -> list[Grid]:
     if path.stat().st_size > MAX_XML:
         raise Unreadable("XML file is too large to open safely")
     root = _safe_xml(path.read_bytes())
     name = lambda e: e.tag.rsplit("}", 1)[-1] if isinstance(e.tag, str) else ""
+    if name(root) in ("MD_Metadata", "metadata") and {name(c) for c in root} & ABOUT_A_MAP:
+        raise Unreadable("Describes the map file it belongs to. It holds no records", "unsupported")
     # A tag that repeats under any parent is a list under every parent, so one-item lists look the same.
     many: set[tuple[str, str]] = set()
 

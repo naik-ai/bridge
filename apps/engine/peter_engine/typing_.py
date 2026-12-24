@@ -52,8 +52,7 @@ MACROS = [
     r"""CREATE OR REPLACE TEMP MACRO num_core(x) AS
         regexp_replace(regexp_replace(trim(x), '(GBP|USD|EUR|[£$€₹¥\s])', '', 'g'), '^\((.*)\)$|^(.*)-$', '-\1\2')""",
     r"""CREATE OR REPLACE TEMP MACRO num_dot(x) AS CASE
-        WHEN regexp_full_match(num_core(x), '[+-]?(\d{1,3}(,\d{3})+|\d+)?(\.\d+)?([eE][+-]?\d+)?')
-             AND regexp_matches(num_core(x), '\d')
+        WHEN regexp_full_match(num_core(x), '[+-]?((\d{1,3}(,\d{3})+|\d+)(\.\d+)?|\.\d+)([eE][+-]?\d+)?')
         THEN replace(num_core(x), ',', '')
         WHEN regexp_full_match(trim(x), '[£$€₹¥]\s*-') THEN '0' END""",
     r"""CREATE OR REPLACE TEMP MACRO num_comma(x) AS CASE

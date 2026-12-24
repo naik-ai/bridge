@@ -36,15 +36,7 @@ NAMED_MONTH = re.compile(
 # What a question is for. URGENT: until it is answered some values are missing or a file is held back. DONE: already
 # settled on evidence, and can be undone. Anything else can wait: the data is complete and correct either way.
 URGENT = {"overlap", "date_order", "output"}
-DONE = {"same_kind", "same_layout", "one_date"}
-_MONTH = (
-    "jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec|january|february|march|april|june|july|august|september|october"
-    "|november|december"
-)
-PERIOD = re.compile(
-    rf"_?(?:({_MONTH})(_?\d{{2}}|_?\d{{4}})?|\d{{4}}_({_MONTH})|[a-z]{{0,2}}_?(1[89]|20)\d\d(_\d\d?){{0,2}}"
-    r"|q[1-4](_?\d{2,4})?|\d{4}_q[1-4])"
-)
+DONE = {"same_kind", "same_layout", "one_date", "snapshots", "two_formats"}
 DATE_FIRST = ("payment_date", "date", "posting_date", "transaction_date")
 GATHERED = {  # note kinds that can occur once per name or file -> title when there are many
     "org_ambiguous": "{n} names are used with several company numbers",
@@ -173,6 +165,25 @@ def _folder_path(p: Part) -> str:
     return Path(p.source["path"].split("!")[0]).parent.as_posix()
 
 
+def _stamp(name: str) -> tuple[int, int, int] | None:
+    """The date in a file's name, as far as it goes. Numbers that could be read two ways count as day first."""
+    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)  # UnderOccJun20
+    year = lambda y: int(y) + 2000 if len(y) == 2 else int(y)
+    ways = [
+        (r"(?<!\d)(20\d\d)[-_. ]?([01]\d)[-_. ]?([0-3]\d)(?!\d)", lambda y, m, d: (int(y), int(m), int(d))),
+        (r"(?<!\d)([0-3]?\d)[-_. ]([01]?\d)[-_. ](20\d\d|\d\d)(?!\d)", lambda d, m, y: (year(y), int(m), int(d))),
+        (r"(?<!\d)([0-3]\d)([01]\d)(20\d\d)(?!\d)", lambda d, m, y: (int(y), int(m), int(d))),
+        (NAMED_MONTH.pattern, lambda m, y: (year(y), MONTHS.index(m[:3].lower()) + 1, 0)),
+        (r"(?<!\d)(20\d\d)(?!\d)", lambda y: (int(y), 0, 0)),
+    ]
+    for pattern, read in ways:
+        found = {read(*m) for m in re.findall(pattern, name, re.I) for m in [m if isinstance(m, tuple) else (m,)]}
+        found = {(y, m, d) for y, m, d in found if m <= 12 and d <= 31}
+        if len(found) == 1:
+            return found.pop()
+    return None
+
+
 class Builder:
     def __init__(self, ws: Workspace, progress: Callable[[str], None] = lambda s: None):
         self.ws, self.progress = ws, progress
@@ -183,6 +194,7 @@ class Builder:
         self.links: list[tuple] = []
         self.copies: list[tuple[Part, Part, int]] = []
         self.comments: list[tuple[str, str, str, str]] = []
+        self.dated: set[tuple[str, str]] = set()  # tables and folders where each file is the state on its own date
         self.auto_pages: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
     def review(
@@ -593,7 +605,7 @@ class Builder:
                 *([p.id] if headerless and len(sig) < 3 else []),
                 *(
                     []
-                    if any(semantics.telling(semantics.slug(n)) for n in p.region.names)
+                    if sum(semantics.telling(semantics.slug(n)) for n in p.region.names) >= min(2, len(sig))
                     else [_called(p)]  # headings such as x and n are in many lists, so what the file is called counts
                 ),
             )
@@ -632,6 +644,7 @@ class Builder:
         self._publisher_dates(order, fams)
         for f in order:
             self._date_order(f, fams[f])
+        self._one_question()
 
         leader: dict[str, str] = {}
         groups: dict[str, list[str]] = {}
@@ -670,18 +683,24 @@ class Builder:
                 if means[f] and not same and means[f] == means[g] and not any(files[f] & files[x] for x in groups[g]):
                     same = (g, s)
             s, g, shared = best
+            tell, need = sum(map(semantics.telling, shared)), min(2, len(a.keys))
             if not forced and s < MERGE_AT:
                 forced = self._successor(f, groups, fams, decided)
             if forced:
                 leader[f] = forced
-            elif s >= MERGE_AT and len(shared) >= min(3, len(a.keys)) and any(map(semantics.telling, shared)):
+            elif (
+                g and s >= self._enough(a, fams[g][0], shared) and len(shared) >= min(3, len(a.keys)) and tell >= need
+            ):
                 leader[f] = g
             elif same:
                 leader[f] = same[0]
                 by_kind[same[0]].append((f, same[1]))
             else:
                 leader[f] = f
-                if s >= SUGGEST_AT and sum(map(semantics.telling, shared)) >= 2:
+                loose = (
+                    any(x.grid["kind"] in PRINTED or x.source["ext"] == "docx" for x in (a, fams[g][0])) if g else False
+                )
+                if s >= (MERGE_AT if loose else SUGGEST_AT) and tell >= 2:
                     pair = "|".join(sorted((f, g)))
                     self.review(
                         "group",
@@ -906,6 +925,12 @@ class Builder:
                     return g
         return None
 
+    def _enough(self, a: Part, b: Part, shared: list[str]) -> float:
+        """Lists from two places under two names must agree nearly in full: a table of regions and one of towns share
+        every measure and are still two tables."""
+        apart = _folder_path(a) != _folder_path(b) and _called(a) != _called(b)
+        return 0.8 if apart and sum(k in semantics.CONCEPTS for k in shared) < 3 else MERGE_AT
+
     def _publisher_dates(self, order: list[str], fams: dict[str, list[Part]]) -> None:
         """A publisher writes dates one way. Its other files settle the ones that could be read both ways; so does a
         month in the file's name, when only one reading puts the dates in that month."""
@@ -918,14 +943,18 @@ class Builder:
                         unsure.append((p, i))
                     elif (way := k.fmt.removesuffix("+serial")) in ("dmy", "mdy"):
                         ways[_folder_path(p)].add(way)
+        proven = set().union(*ways.values())
         for p, i in unsure:
             way = self._named_month(p, i)
             said = "the month in the file name"
             if not way and (way := self._first_of_month(p, i)):
-                said = "every date is the first of a month"
+                said = "most dates are the first of a month"
             if not way and len(ways[_folder_path(p)]) == 1 and _folder(p):
                 (way,) = ways[_folder_path(p)]
                 said = "other files in this folder"
+            if not way and len(proven) == 1 and sum(map(bool, ways.values())) >= 3:
+                (way,) = proven
+                said = "every other file that shows it"
             if way:
                 p.kinds[i] = Kind(p.kinds[i].kind, way)
                 p.date_source[p.keys[i]] = said
@@ -934,15 +963,16 @@ class Builder:
         """1/1/85, 2/1/85 and so on for years is one figure a month. Read the other way, all of it happened in January."""
         c = f"c{p.region.cols[i]}"
         a, b, months_a, months_b, years = self.con.execute(
-            "SELECT max(a), max(b), count(DISTINCT a), count(DISTINCT b), count(DISTINCT y) FROM (SELECT x[1]::INT AS a, "
+            "SELECT avg((a = 1)::INT), avg((b = 1)::INT), count(DISTINCT a), count(DISTINCT b), count(DISTINCT y) FROM "
+            "(SELECT x[1]::INT AS a, "
             f"x[2]::INT AS b, x[3] AS y FROM (SELECT regexp_extract_all({c}, '\\d+') AS x FROM {self.body(p)} "
             f"WHERE _status='record' AND regexp_matches(trim({c}), '{typing_.SLASHED}')))"
         ).fetchone()
-        if years < 2 or {a, b} == {1}:
-            return None
-        if b == 1 and months_a >= 4:
+        if years < 2:
+            return None  # and a few other days among them do not change what the many firsts say
+        if b >= 0.6 and a <= 0.3 and months_a >= 4:
             return "mdy"
-        return "dmy" if a == 1 and months_b >= 4 else None
+        return "dmy" if a >= 0.6 and b <= 0.3 and months_b >= 4 else None
 
     def _named_month(self, p: Part, i: int) -> str | None:
         name = Path(p.source["path"].split("!")[-1]).stem + " " + (p.grid["sheet"] or "")
@@ -994,6 +1024,28 @@ class Builder:
                     ],
                 )
 
+    def _one_question(self) -> None:
+        """Files from one country write dates one way, so many questions about it are asked once."""
+        asked = [r for r in self.reviews.values() if r["kind"] == "date_order"]
+        if len(asked) < 2:
+            return
+        for r in asked:
+            del self.reviews[r["id"]]
+        self.review(
+            "date_order",
+            "*",
+            f"Day or month first, in {len(asked)} columns?",
+            "Every date in them is valid both ways, so none were converted. The answer is used only where the dates "
+            "themselves do not show it.",
+            "Choose the order these publishers use.",
+            sum(r["affected"] for r in asked),
+            [r["title"].split("(")[-1].rstrip(")") + ": " + r["why"].split(" is valid")[0][14:] for r in asked],
+            [
+                dict(label="Day first", kind="date_order", key="*", value="dmy"),
+                dict(label="Month first", kind="date_order", key="*", value="mdy"),
+            ],
+        )
+
     def _equivalents(self) -> None:
         """Columns that fill the same role in different layouts are suggested, never merged silently."""
         for ds, parts in self.datasets.items():
@@ -1029,7 +1081,7 @@ class Builder:
                         for k, t in p.kind_map.items()
                         if (semantics.REFERENCE.search(k) if role == "reference" else semantics._family(t) == role)
                     ]
-                    if len(own) == 1:
+                    if len(own) == 1 and not re.search(r"(19|20)\d\d|^column_\d+$", own[0]):
                         holds[own[0]].append(f)
                 if len(holds) < 2:
                     continue
@@ -1390,12 +1442,16 @@ class Builder:
             pairs += self._twins(ds, by, {x for a, b, _ in pairs for x in (a, b)}, rows)
             self.con.execute("DROP TABLE _t_prints")
             rank = {p.id: (p.source["id"], p.id) for p in parts}
+            self._snapshots(ds, by, pairs, rows)
             ask: dict[tuple[str, str], list[dict]] = defaultdict(list)
             for a, b, common in pairs:
                 old, new = sorted((a, b), key=lambda x: rank[x])
                 pair, folder = f"{old}|{new}", tuple(_folder_path(by[x]) for x in (old, new))
                 choice = self.dec["overlap"].get(pair) or self.dec["overlap"].get("|".join(("folder", *folder)))
                 if choice == "both" or by[old].held or by[new].held:
+                    continue
+                stamps = {_stamp(Path(by[x].source["path"].split("!")[-1]).stem) for x in (old, new)}
+                if not choice and folder[0] == folder[1] and (ds, folder[0]) in self.dated and len(stamps) == 2:
                     continue
                 inside = common == rows[new], common == rows[old]
                 if not any(inside) and not choice and self._printed_copy(ds, by[old], by[new]):
@@ -1472,6 +1528,85 @@ class Builder:
                     self.con.execute(f"DELETE FROM {q(ds)} WHERE {w}")
             if not moved:
                 break
+
+    def _snapshots(self, ds: str, by: dict[str, Part], pairs: list[tuple], rows: dict[str, int]) -> None:
+        """Two cases that need no answer. One list saved in two formats is one list. And a register published again and
+        again, each file named after its date, is one register: the latest is how things stand. Where only some of the dated
+        files repeat each other they are not one register but a figure for each date, and all of them stay."""
+        name = lambda x: Path(by[x].source["path"].split("!")[-1])
+        dated = not self._pays(ds)
+        near: dict[str, set[str]] = defaultdict(set)
+        formats = []
+        for a, b, common in pairs:
+            pair = "|".join(sorted((a, b), key=lambda x: (by[x].source["id"], x)))
+            folder = _folder_path(by[a])
+            if folder != _folder_path(by[b]) or self.dec["overlap"].get(pair):
+                continue
+            if name(a).stem.casefold() == name(b).stem.casefold() and name(a).suffix != name(b).suffix:
+                if common not in (rows[a], rows[b]) and not self._printed_copy(ds, by[a], by[b]):
+                    formats.append((a, b))
+            elif (
+                dated and _stamp(name(a).stem) and _stamp(name(b).stem) and _stamp(name(a).stem) != _stamp(name(b).stem)
+            ):
+                near[a].add(b)
+                near[b].add(a)
+        told: dict[str, dict[str, list]] = {"two_formats": defaultdict(list), "snapshots": defaultdict(list)}
+
+        def hold(kind: str, drop: str, keep: str) -> None:
+            folder = _folder_path(by[keep])
+            if self.dec["overlap"].get(f"folder|{folder}|{folder}") is None:
+                by[drop].held = keep
+                told[kind][folder].append((drop, keep))
+
+        for a, b in formats:
+            keep, drop = sorted((a, b), key=lambda x: (by[x].grid["kind"] in PRINTED, -rows[x], x))
+            hold("two_formats", drop, keep)
+        while near:
+            todo, group = [next(iter(near))], set()
+            while todo:
+                x = todo.pop()
+                if x not in group:
+                    group.add(x)
+                    todo += near.pop(x, ())
+            folder = _folder_path(by[next(iter(group))])
+            whole = {x for x in by if _folder_path(by[x]) == folder and _stamp(name(x).stem)}
+            group = {x for x in group if not by[x].held}
+            if {_stamp(name(x).stem) for x in whole} - {_stamp(name(x).stem) for x in group}:
+                self.dated.add((ds, folder))
+                continue
+            keep = max(group, key=lambda x: (_stamp(name(x).stem), x), default=None)
+            for x in sorted(group - {keep}):
+                hold("snapshots", x, keep)
+        why = {
+            "two_formats": (
+                "{n} lists were saved in two formats",
+                "The files have one name and nearly all records in common. The fuller one is loaded and the other held "
+                "back, so nothing is counted twice.",
+            ),
+            "snapshots": (
+                "{n} earlier copies of a list were held back",
+                "Each file is named after its date and repeats most of the one before. The latest is loaded; the "
+                "records of the others are kept beside it.",
+            ),
+        }
+        for kind, found in told.items():
+            for folder, held in found.items():
+                title, about = why[kind]
+                self.review(
+                    kind,
+                    f"{ds}|{folder}",
+                    title.format(n=len(held)) + f" in {ds}",
+                    about,
+                    "Load them all to compare one date with another.",
+                    sum(rows[d] for d, _ in held),
+                    [f"{by[d].grid['where'].split('/')[-1]} / {by[k].grid['where'].split('/')[-1]}" for d, k in held],
+                    [dict(label="Load them all", kind="overlap", key=f"folder|{folder}|{folder}", value="both")],
+                )
+
+    def _pays(self, ds: str) -> bool:
+        """Payments belong to the day they were made, so an older list of them is not out of date."""
+        cols = self.columns[ds]
+        return any(c in cols for c in semantics.MONEY) and any(c in cols for c in quality.DATES)
 
     def _printed_copy(self, ds: str, a: Part, b: Part) -> bool:
         """A PDF of a list that is here as data too. Texts may be cut off to fit the page, so what decides is that every
@@ -1614,27 +1749,18 @@ class Builder:
     def _by_period(self) -> None:
         """A column for every month or year is one column of periods and one of values. The rows are laid out that way in
         a table of their own when a person asks for it; the table as it was published stays."""
+        wide: list[tuple[str, str]] = []
         for ds in self.datasets:
             cols = self.columns[ds]
-            at = [c for c, t in cols.items() if PERIOD.fullmatch(c) and t in quality.NUMERIC]
+            at = [c for c, t in cols.items() if semantics.PERIOD.fullmatch(c) and t in quality.NUMERIC]
             if len(at) < 3:
                 continue
             biggest = ", ".join(f"max({q(c)})" for c in at)
             if self.con.execute(f"SELECT greatest({biggest}) <= 1 FROM {q(ds)}").fetchone()[0] is not False:
                 continue  # yes or no for each month, which describes the row
             name = f"{ds}_by_period"
-            asked = self.dec["by_period"].get(ds)
-            self.review(
-                "by_period",
-                ds,
-                f"{ds} has a column for each of {len(at)} periods",
-                f"{', '.join(at[:6])}{' and others' if len(at) > 6 else ''}. One row for each period is easier to "
-                "add up and chart.",
-                "The table stays as it is either way.",
-                len(at),
-                None,
-                [{"label": f"Also make {name}", "kind": "by_period", "key": ds, "value": True}],
-            )
+            asked = self.dec["by_period"].get(ds, self.dec["by_period"].get("*"))
+            wide.append((ds, f"{ds}: {', '.join(at[:6])}{' and others' if len(at) > 6 else ''}"))
             if not asked or name in self.datasets or name in RESERVED or name in self.dec["output"]:
                 continue
             rest = [c for c in cols if c not in at]
@@ -1653,6 +1779,27 @@ class Builder:
             told = [(name, i, c, ds, c) for i, c in enumerate(rest)]
             told += [(name, len(rest), period, ds, None), (name, len(rest) + 1, value, ds, None)]
             self.insert("_meta.outputs", told)
+        if wide:
+            one = len(wide) == 1
+            self.review(
+                "by_period",
+                wide[0][0] if one else "*",
+                f"{wide[0][0]} has a column for each period"
+                if one
+                else f"{len(wide)} tables have a column for each period",
+                "One row for each month or year is easier to add up and chart.",
+                "The tables stay as they are either way.",
+                len(wide),
+                [w for _, w in wide],
+                [
+                    dict(
+                        label="Also lay the periods out as rows",
+                        kind="by_period",
+                        key=wide[0][0] if one else "*",
+                        value=True,
+                    )
+                ],
+            )
 
     # ---- 10. accounting -----------------------------------------------------
     def finish(self) -> None:

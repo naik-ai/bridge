@@ -264,6 +264,8 @@ def map_columns(
             key, why = slug(n), "header"
             if known:
                 conflicts.append(f"'{n}' looks like {known} but holds {k} values")
+        if key.endswith("_org_id"):
+            key += "_in_file"  # the engine numbers organisations itself, also in files that it exported before
         if key in keys:
             conflicts.append(f"'{n}' and '{names[keys.index(key)]}' both mean {key}")
             key, why = slug(n), "header"
@@ -342,20 +344,40 @@ ANYWHERE = frozenset(
     "jan feb mar apr may jun jul aug sep sept oct nov dec january february march april june july august september october "
     "november december mon tue wed thu fri sat sun q1 q2 q3 q4 "
     "source_row source_column geometry geometry_type geometry_coordinates coordinates features crs crs_type crs_properties_name bbox long lat "
-    "longitude latitude xcoord ycoord x_coord y_coord poly_id polyid point_id area perimeter shape_leng shape_area".split()
+    "longitude latitude xcoord ycoord x_coord y_coord poly_id polyid point_id area perimeter shape_leng shape_area "
+    "easting northing eastings northings x_coordinate y_coordinate grid_reference shape shape_length shape_le_1 shape_ar_1 "
+    "objectid fid gid globalid created_date last_edited_date created_user last_edited_user version "
+    "address address1 address2 address3 address4 address_1 address_2 address_3 address_4 town city county country "
+    "postcode post_code ward district region telephone telephone_no phone email website url contact notes comments "
+    "description total_number grand_total".split()
 )
+
+
+_MONTH = (
+    "jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec|january|february|march|april|june|july|august|september|october"
+    "|november|december"
+)
+PERIOD = re.compile(
+    rf"_?(?:({_MONTH})(_?\d{{2}}|_?\d{{4}})?|\d{{4}}_({_MONTH})|[a-z]{{0,2}}_?(1[89]|20)\d\d(_\d\d?){{0,2}}"
+    r"|q[1-4](_?\d{2,4})?|\d{4}_q[1-4])"
+)
+
+
+def dated(key: str) -> bool:
+    """A column for one stretch of time, such as apr_2014 or n_2012_13. Next year's file has others in its place."""
+    return bool(PERIOD.fullmatch(key) and re.search(r"\d\d", key))
 
 
 def telling(key: str) -> bool:
     """Whether a heading says something about what is recorded. x, v3, year and a missing heading are in any table."""
-    return key not in ANYWHERE and not re.fullmatch(r"column_\d+|[a-z]{1,2}_?\d*|[a-z]+_?\d+", key)
+    return key not in ANYWHERE and not re.fullmatch(r"column_\d+|n_(19|20)\d\d(_\d+)?|[a-z]{1,2}_?\d*|[a-z]+_?\d+", key)
 
 
 def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:
     """Weighted Jaccard over column keys; a shared name holding different types is not a match, and one that any
     table could have counts for little."""
     shared = [k for k in a if k in b and compatible(_family(a[k]), b[k])]
-    w = lambda k: 1.5 if k in CONCEPTS else 1.0 if telling(k) else 0.3
+    w = lambda k: 1.5 if k in CONCEPTS else 0 if dated(k) else 1.0 if telling(k) else 0.3
     union = sum(w(k) for k in {*a, *b})
     return (sum(map(w, shared)) / union if union else 0.0), shared
 

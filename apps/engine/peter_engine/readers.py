@@ -1010,9 +1010,18 @@ def read(path: Path, ext: str, label: str = "", recipes: list[dict] | None = Non
         from . import markup
 
         return getattr(markup, MARKUP[ext])(path, ext)
+    if ext in MAP_FILES:
+        raise Unreadable(MAP_FILES[ext], "unsupported")
     if ext not in READERS:
         raise Unreadable(f"No reader for .{ext or '(none)'} files yet", "unsupported")
     return READERS[ext](path, ext)
+
+
+# A map comes as several files with one name. The .dbf holds a record for each thing on it.
+_BESIDE = "Only helps to open the map file it belongs to. It holds no records"
+MAP_FILES = dict.fromkeys("shx sbx sbn prj cpg qpj qix qmd fbn fbx ain aih atx ixs mxs lyr".split(), _BESIDE) | {
+    "shp": "The outlines on this map are not loaded. What each of them stands for is in the .dbf file of the same name"
+}
 
 
 def iter_rows(parquet: Path) -> Iterator[tuple]:
