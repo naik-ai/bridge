@@ -111,12 +111,13 @@ def test_similar_companies_are_not_merged(tmp_path):
     got = dict(con.execute("SELECT name, org_id FROM organisation_names").fetchall())
     assert got["ABC Engineering Limited"] == got["A.B.C. Engineering Ltd"]
     assert len(set(got.values())) == 3
-    asked = [r for r in query.reviews(ws) if r["kind"] == "org_match"]
-    assert asked
     con.close()
-    for r in asked:
-        o = r["options"][0]
-        ws.decide(o["kind"], o["key"], o["value"])
+    # Three doubtful pairs cost at most one question, and every pair can still be answered alone.
+    assert len([r for r in query.reviews(ws) if r["kind"] == "org_policy"]) == 1
+    pairs = query.org_candidates(ws)["rows"]
+    assert len(pairs) == 3
+    for r in pairs:
+        ws.decide("org_match", r["key"], True)
     build.update(ws)
     con = query.connect(ws)
     assert len(set(dict(con.execute("SELECT name, org_id FROM organisation_names").fetchall()).values())) == 1
@@ -659,13 +660,13 @@ def test_payment_lists_with_other_columns_share_one_table(tmp_path):
 
 
 def test_spelling_and_excel_rounding(tmp_path):
-    head = "Supplier,Department{},Amount,Payment Date,Supplier{} Code\n"
+    head = "Supplier,Department{},Amount,Payment Date,Regional{} Code\n"
     body = "".join(f"Firm {i} Ltd,Sub{i},{i}00.1000000000{i},{i + 12}/01/2025,{i}\n" for i in range(1, 9))
-    _, con = quick(tmp_path, {"a/x.csv": head.format("_Sub", "") + body, "b/y.csv": head.format("Sub", "r") + body})
+    _, con = quick(tmp_path, {"a/x.csv": head.format("_Sub", "") + body, "b/y.csv": head.format("Sub", "l") + body})
     cols = con.execute("SELECT col, type FROM _meta.columns WHERE col IN ('amount','department_sub')").fetchall()
     assert sorted(cols) == [("amount", "DECIMAL(24,4)"), ("department_sub", "VARCHAR")]
     asked = [t for (t,) in con.execute("SELECT title FROM _meta.reviews WHERE kind='equivalent'").fetchall()]
-    assert "Same meaning? supplier_code and supplierr_code" in asked
+    assert "Same meaning? regional_code and regionall_code" in asked
 
 
 def test_same_list_in_two_formats_is_not_counted_twice(tmp_path):
@@ -681,4 +682,110 @@ def test_same_list_in_two_formats_is_not_counted_twice(tmp_path):
     _, con = quick(tmp_path, {"jan.csv": csv})
     assert con.execute("SELECT count(*), sum(amount)::DOUBLE FROM supplier_payments").fetchone() == (8, 36804.0)
     assert con.execute("SELECT count(*) FROM _meta.held_rows").fetchone() == (8,)
-    assert con.execute("SELECT count(*) FROM _meta.reviews WHERE kind='overlap'").fetchone() == (1,)
+    kinds = [k for (k,) in con.execute("SELECT kind FROM _meta.reviews").fetchall()]
+    assert "copies" in kinds and "overlap" not in kinds  # nothing is lost, so nobody is asked
+
+
+def test_two_versions_are_one_question_for_the_whole_folder(tmp_path):
+    head = "Supplier,Department,Payment Date,Amount\n"
+    row = lambda m, i, a: f"Firm {i} Ltd,Roads,{i + 12}/{m:02d}/2025,{a}\n"
+    files = {}
+    for m in (1, 2, 3):
+        body = "".join(row(m, i, i * 100) for i in range(1, 12))
+        files[f"alder/{m}.csv"] = head + body + row(m, 12, 7)
+        files[f"alder/{m}_revised.csv"] = head + body + row(m, 12, 9)
+    ws, con = quick(tmp_path, files)
+    (r,) = [r for r in query.reviews(ws) if r["kind"] == "overlap"]
+    assert "3 are only in the earlier" in r["why"] and "3 only in the later" in r["why"]
+    total = "SELECT count(*), sum(amount)::DOUBLE FROM supplier_payments"
+    assert con.execute(total).fetchone() == (36, 3 * 6607.0)
+    con.close()
+    o = next(o for o in r["options"] if o["value"] == "newer")
+    ws.decide(o["kind"], o["key"], o["value"])
+    # Next month arrives in two versions as well: the answer already covers it.
+    body = "".join(row(4, i, i * 100) for i in range(1, 12))
+    for name, last in (("4", 7), ("4_revised", 9)):
+        (tmp_path / "in" / "alder" / f"{name}.csv").write_text(head + body + row(4, 12, last))
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute(total).fetchone() == (48, 4 * 6609.0)
+    assert not [r for r in query.reviews(ws) if r["kind"] == "overlap"]
+
+
+def test_date_columns_are_one_question_and_stay_answered(tmp_path):
+    row = "".join(f"Firm {i} Ltd,Roads,{i + 12}/01/2025,{i}00\n" for i in range(1, 9))
+    heads = {"a": "Payment Date", "b": "Posting Date", "c": "Invoice Date"}
+    files = {
+        f"{k}/x.csv": f"Supplier,Department,{d},Amount\n{row.replace('Firm', 'Firm ' + k)}" for k, d in heads.items()
+    }
+    ws, con = quick(tmp_path, {k: v for k, v in files.items() if k != "c/x.csv"})
+    (r,) = [r for r in query.reviews(ws) if r["kind"] == "equivalent"]
+    con.close()
+    o = next(o for o in r["options"] if o["value"] == "payment_date")
+    ws.decide(o["kind"], o["key"], o["value"])
+    (tmp_path / "in" / "c").mkdir()
+    (tmp_path / "in" / "c" / "x.csv").write_text(files["c/x.csv"])
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT count(payment_date) FROM supplier_payments").fetchone() == (24,)
+    assert not [r for r in query.reviews(ws) if r["kind"] == "equivalent"]
+
+
+def test_misspelt_heading_and_long_codes(tmp_path):
+    head = "Suppllier ID,Supplier Name,Department,Payment Date,Amount\n"
+    body = "".join(f"3.0000002163233{i}E14,Firm {i} Ltd,Roads,{i + 12}/01/2025,{i}00\n" for i in range(1, 9))
+    _, con = quick(tmp_path, {"a.csv": head + body})
+    got = con.execute("SELECT min(supplier_id)::VARCHAR FROM supplier_payments").fetchone()
+    assert got == ("300000021632331",)
+
+
+def test_uneven_large_csv_is_read_without_loading_it(tmp_path, monkeypatch):
+    from peter_engine import readers
+
+    monkeypatch.setattr(readers, "LARGE_CSV", 1000)
+    body = "".join(f"Firm {i},{i},Leeds\n" for i in range(400))
+    ws, con = quick(tmp_path, {"short.csv": "name,ref,town\n" + body + "Broken\nFirm x,9,York\n" + body})
+    assert ws.rows("SELECT nrows FROM grids")[0]["nrows"] == 803
+    assert con.execute("SELECT count(*) FROM _meta.reviews WHERE kind='uneven_rows'").fetchone() == (1,)
+    assert con.execute("SELECT count(*), sum(ref)::INT FROM short WHERE town IS NOT NULL").fetchone() == (801, 159609)
+
+
+def test_register_names_settle_who_is_who(tmp_path, monkeypatch):
+    from peter_engine import register
+
+    monkeypatch.setattr(register, "SMALLEST", 5)
+    head = "CompanyName, CompanyNumber,CompanyStatus,RegAddress.PostCode,PreviousName_1.CONDATE, PreviousName_1.CompanyName\n"
+    reg = [
+        ("ACORN BUILDERS LIMITED", "01000001", "OLD ACORN LIMITED"),
+        ("ACORN BUILDERS (LEEDS) LIMITED", "01000002", ""),
+        ("BIRCH PLC", "01000003", ""),
+        ("BIRCH LIMITED", "01000004", ""),
+        ("CEDAR CARE LIMITED", "01000005", ""),
+        ("DATE HOLDINGS LIMITED", "01000006", ""),
+    ]
+    files = {"register.csv": head + "".join(f'"{n}","{k}","Active","LS1 1AA","","{p}"\n' for n, k, p in reg)}
+    paid = ["Acorn Builders Ltd", "ACORN BUILDERS LIMITED", "Acorn Builders (Leeds) Ltd", "Old Acorn Ltd", "Birch",
+            "Birch Ltd", "Birch plc", "Cedar Care", "Redacted", "REDACTED PERSONAL DATA"]  # fmt: skip
+    files["pay.csv"] = "Supplier,Department,Payment Date,Amount\n" + "".join(
+        f"{n},Roads,{i + 12}/01/2025,{i}00\n" for i, n in enumerate(paid, 1)
+    )
+    ws, con = quick(tmp_path, files)
+    assert (
+        register.path(ws)
+        and "company_name" not in con.execute("SELECT string_agg(col) FROM _meta.columns").fetchone()[0]
+    )
+    got = {
+        n: (num, likely)
+        for n, num, likely in con.execute(
+            "SELECT n.name, o.company_number, o.likely_company_number FROM organisation_names n JOIN organisations o USING(org_id)"
+        ).fetchall()
+    }
+    assert got["Acorn Builders Ltd"] == got["ACORN BUILDERS LIMITED"] == ("01000001", None)
+    assert got["Acorn Builders (Leeds) Ltd"][0] == "01000002"
+    assert got["Old Acorn Ltd"] == (None, "01000001")  # former name: a lead, not a link
+    assert got["Birch"] == (None, None) and got["Birch Ltd"][0] == "01000004" and got["Birch plc"][0] == "01000003"
+    assert got["Cedar Care"] == (None, "01000005")
+    assert "Redacted" not in got and "REDACTED PERSONAL DATA" not in got
+    assert con.execute("SELECT count(*) FROM registered_companies").fetchone()[0] >= 4

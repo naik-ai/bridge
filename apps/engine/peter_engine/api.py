@@ -215,6 +215,10 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
         finally:
             con.close()
 
+    @app.get("/api/org-candidates")
+    def org_candidates(outcome: str = "possible", search: str = "", offset: int = 0, limit: int = 50):
+        return ok(query.org_candidates(ws, outcome, search, max(offset, 0), max(limit, 1)))
+
     @app.get("/api/reviews")
     def reviews():
         return ok(query.reviews(ws))

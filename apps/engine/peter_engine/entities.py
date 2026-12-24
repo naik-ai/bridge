@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz, process
 
-from .semantics import CONCEPTS, ORG_NORM, org_core
+from . import readers, register
+from .semantics import CONCEPTS, ORG_NORM, ORG_SUFFIX, org_core
 
 if TYPE_CHECKING:
     from .build import Builder
@@ -15,6 +17,33 @@ if TYPE_CHECKING:
 ORG_COLUMNS = [c for c, (_, role, _) in CONCEPTS.items() if role == "org"]
 MAX_FUZZY = 200_000
 BAD_NUMBERS = "regexp_matches(upper(trim({n}::VARCHAR)), '^(0+|N/?A|NONE|TBC|UNKNOWN)$')"
+
+
+# Payees the publisher has hidden. They are different people, so they must never become one organisation.
+HIDDEN = re.compile(r"\b(redacted|withheld|anonymised|anonymized)\b")
+HIDDEN_WORDS = set(
+    "redacted withheld anonymised anonymized personal data name names individual individuals confidential information "
+    "details supplier payee vendor person private sensitive under gdpr foi exempt due to for reasons the and of".split()
+)
+# Names that repeat from town to town: the same words at two publishers are not evidence of one organisation.
+LOCAL = re.compile(
+    r"\b(schools?|academy|nursery|nurseries|pre ?school|playgroup|church|parish|pcc|diocese|surgery|medical centre|"
+    r"health centre|pharmacy|village hall|community centre|scouts?|guides?|allotments?|care home|nursing home|"
+    r"mr|mrs|miss|ms|dr|rev|cllr|councillor)\b"
+)
+CODES = re.compile(r"^(supplier|vendor|creditor|payee|merchant)_(id|number|no|code|ref|reference)$")
+RATES = {  # share of pairs that were one company, measured on names with known numbers in public contract notices
+    "legal_form": "94%",
+    "spelling": "96%",
+}
+
+
+def hidden(norm: str) -> bool:
+    return bool(HIDDEN.search(norm)) and set(norm.split()) <= HIDDEN_WORDS
+
+
+def folder_sql(col: str) -> str:
+    return f"regexp_replace(split_part({col}, '!', 1), '/?[^/]*$', '')"
 
 
 def resolve(b: Builder) -> None:
@@ -39,17 +68,26 @@ def resolve(b: Builder) -> None:
     b.registries = registries
     if not uses:
         return
+    number = lambda num: f"CASE WHEN {BAD_NUMBERS.format(n=num)} THEN NULL ELSE upper(trim({num}::VARCHAR)) END"
     selects = " UNION ALL ".join(
-        f"SELECT '{ds}' AS dataset, '{c}' AS col, {q(c)} AS name, "
-        + (f"CASE WHEN {BAD_NUMBERS.format(n=num)} THEN NULL ELSE upper(trim({num}::VARCHAR)) END" if num else "NULL")
-        + f" AS number FROM {q(ds)} WHERE {q(c)} IS NOT NULL"
+        f"SELECT {q(c)} AS name, {number(num) if num else 'NULL'} AS number, {folder_sql('_file')} AS folder "
+        f"FROM {q(ds)} WHERE {q(c)} IS NOT NULL"
         for ds, c, num in uses
     )
-    names = con.execute(
-        f"SELECT name, {norm('name')} AS norm, number, count(*) FROM ({selects}) GROUP BY ALL ORDER BY ALL"
-    ).fetchall()
+    con.execute(
+        f"CREATE TEMP TABLE org_uses AS SELECT name, {norm('name')} AS norm, number, folder, count(*) AS n "
+        f"FROM ({selects}) GROUP BY ALL"
+    )
+    raw = con.execute("SELECT name, norm, number, folder, n FROM org_uses ORDER BY ALL").fetchall()
+    con.execute("DROP TABLE org_uses")
+    clean = {}
+    for name, nrm, *_ in raw:
+        if name not in clean:
+            kept = " ".join(HIDDEN.sub(" ", nrm).split())
+            clean[name] = None if hidden(nrm) else kept or nrm or name.lower()
+    reg = _look_up(b, sorted({v for v in clean.values() if v}), sorted({r[2] for r in raw if r[2]}))
 
-    # Union-find over (name, number) uses.
+    # Union-find over what is known to be one organisation.
     up: dict[tuple, tuple] = {}
 
     def find(x: tuple) -> tuple:
@@ -58,28 +96,45 @@ def resolve(b: Builder) -> None:
             x = up[x]
         return x
 
-    node = lambda n, num: ("num", num) if num else ("norm", n)
     split = b.dec["org_split"]
     numbers: dict[str, set[str]] = defaultdict(set)
-    for _, nrm, num, _ in names:
-        if num:
-            numbers[nrm].add(num)
-    where: dict[tuple, tuple] = {}
+    for name, _, num, _, _ in raw:
+        if num and clean[name]:
+            numbers[clean[name]].add(num)
+    where: dict[tuple, tuple] = {}  # (name, number, publisher or None) -> node
     method: dict[tuple, str] = {}
-    for name, nrm, num, _ in names:
-        nrm = nrm or name.lower()
+    uses_of: dict[tuple, int] = defaultdict(int)
+    spot: dict[tuple, tuple] = {}  # (name, number, folder) -> key of `where`
+    mistyped: list[tuple[str, str, str]] = []
+    for name, _, num, folder, n in raw:
+        nrm = clean[name]
+        if nrm is None:
+            continue
+        official = reg.exact.get(nrm)
+        local = not official and not num and len(numbers[nrm]) != 1 and LOCAL.search(nrm)
+        key = (name, num, folder if local else None)
+        spot[(name, num, folder)] = key
+        uses_of[key] += n
+        if key in where:
+            continue
         if split.get(name):
-            k = ("split", name)
-            method[(name, num)] = "decision: kept separate"
+            k, why = ("split", name), "decision: kept separate"
+        elif official and num and official != num.zfill(8):
+            # Company names are unique in the register, while typed numbers often have a wrong digit.
+            k, why = ("num", official), "registered name; the number given belongs to another company or none"
+            mistyped.append((name, num, official))
+        elif official:
+            k, why = ("num", official), "registered name"
         elif num:
-            k = node(nrm, num)
-            method[(name, num)] = "registration number"
+            k, why = ("num", num.zfill(8) if num.isdigit() else num), "registration number"
         elif len(numbers[nrm]) == 1:
-            k = ("num", next(iter(numbers[nrm])))
-            method[(name, num)] = "same name as a record with a registration number"
+            one = next(iter(numbers[nrm]))
+            k = ("num", one.zfill(8) if one.isdigit() else one)
+            why = "same name as a record with a registration number"
+        elif local:
+            k, why = ("norm", f"{nrm}\x1f{folder}"), "same name at the same publisher"
         else:
-            k = ("norm", nrm)
-            method[(name, num)] = "same name after normalising case, punctuation and Ltd/Limited"
+            k, why = ("norm", nrm), "same name after normalising case, punctuation and Ltd/Limited"
             if len(numbers[nrm]) > 1:
                 b.review(
                     "org_ambiguous",
@@ -91,75 +146,205 @@ def resolve(b: Builder) -> None:
                     evidence=sorted(numbers[nrm]),
                 )
         up.setdefault(k, k)
-        where[(name, num)] = k
+        where[key], method[key] = k, why
+    if mistyped:
+        b.review(
+            "org_number",
+            "all",
+            f"{len(mistyped):,} company numbers do not belong to the company named",
+            "The name is a registered company with a different number, so the registered number was used. "
+            "The number in the file is kept.",
+            "Nothing, unless a name was wrong rather than its number.",
+            len(mistyped),
+            [f"{n}: {a} given, {o} registered" for n, a, o in mistyped],
+        )
 
     label: dict[tuple, tuple[int, str]] = {}
-    for name, _, num, n in names:
-        k = where[(name, num)]
-        if k not in label or (n, name) > label[k]:
-            label[k] = (n, name)
     norms: dict[tuple, str] = {}
-    for name, nrm, num, _ in names:
-        norms.setdefault(where[(name, num)], nrm or name.lower())
-    by_norm = {v: k for k, v in reversed(list(norms.items()))}
+    for key, k in where.items():
+        if k not in label or (uses_of[key], key[0]) > label[k]:
+            label[k] = (uses_of[key], key[0])
+        # A number is known by its unregistered spelling only when no better one exists.
+        norms.setdefault(k, clean[key[0]])
+    known = reg.numbers | set(reg.exact.values())
 
+    def join(x: tuple, y: tuple, why: str) -> None:
+        rx, ry = sorted((find(x), find(y)))
+        if rx == ry:
+            return
+        up[ry] = rx
+        for key, k in where.items():
+            if k in (x, y) and "number" not in method[key] and method[key] != "registered name":
+                method[key] = why
+
+    by_norm = defaultdict(list)
+    for key, k in where.items():
+        if k not in by_norm[clean[key[0]]]:
+            by_norm[clean[key[0]]].append(k)
     for pair, verdict in b.dec["org_match"].items():
         x, _, y = pair.partition("|")
-        if verdict and x in by_norm and y in by_norm:
-            rx, ry = sorted((find(by_norm[x]), find(by_norm[y])))
-            up[ry] = rx
-    _suggest(b, norms, label, find, numbers)
+        if verdict and by_norm.get(x) and by_norm.get(y):
+            for other in by_norm[x][1:] + by_norm[y]:
+                join(by_norm[x][0], other, "confirmed match")
+    distinct = lambda x, y: _number(find(x), up, find) and _number(find(y), up, find)
+    _same_code(b, uses, spot, where, clean, join, distinct, find, known)
+    _candidates(b, norms, label, find, distinct, join)
 
     org_id = lambda k: h("org", *find(k))
     orgs: dict[str, tuple] = {}
     for k in up:
-        r = find(k)
-        nums = sorted(m[1] for m in up if m[0] == "num" and find(m) == r) if r[0] != "norm" or k[0] == "num" else []
-        cur = orgs.get(org_id(k))
-        best = max(label[k], (cur[1], cur[2])) if cur else label[k]
-        orgs[org_id(k)] = (org_id(k), best[0], best[1], (nums or ([cur[3]] if cur and cur[3] else [None]))[0])
+        oid = org_id(k)
+        num = k[1] if k[0] == "num" else None
+        cur = orgs.get(oid)
+        best = max(label[k], cur[0]) if cur else label[k]
+        orgs[oid] = (best, min(filter(None, (num, cur and cur[1])), default=None))
     con.execute(
-        "CREATE TABLE organisations(org_id VARCHAR, name VARCHAR, company_number VARCHAR, "
-        "registry_match VARCHAR, registry_dataset VARCHAR)"
+        "CREATE TABLE organisations(org_id VARCHAR, name VARCHAR, company_number VARCHAR, registry_match VARCHAR, "
+        "registry_dataset VARCHAR, likely_company_number VARCHAR, likely_because VARCHAR)"
     )
-    b.insert("organisations(org_id, name, company_number)", [(o[0], o[2], o[3]) for o in sorted(orgs.values())])
+    likely = {}
+    for k in up:
+        if (hit := reg.likely.get(norms[k])) and not orgs[org_id(k)][1]:
+            likely[org_id(k)] = hit
+    b.insert(
+        "organisations",
+        [
+            (
+                o,
+                best[1],
+                num,
+                "company register" if num in known else None,
+                "register" if num in known else None,
+                *likely.get(o, (None, None)),
+            )
+            for o, (best, num) in sorted(orgs.items())
+        ],
+    )
     con.execute(
-        "CREATE TABLE organisation_names(name VARCHAR, company_number VARCHAR, org_id VARCHAR, "
+        "CREATE TABLE organisation_names(name VARCHAR, company_number VARCHAR, publisher VARCHAR, org_id VARCHAR, "
         "uses BIGINT, method VARCHAR)"
     )
     b.insert(
         "organisation_names",
         [
-            (
-                name,
-                num,
-                org_id(where[(name, num)]),
-                n,
-                method[(name, num)] if find(where[(name, num)]) == where[(name, num)] else "confirmed match",
-            )
-            for name, _, num, n in names
+            (name, num, folder, org_id(k), uses_of[(name, num, folder)], method[(name, num, folder)])
+            for (name, num, folder), k in sorted(where.items(), key=lambda x: tuple(map(str, x[0])))
         ],
     )
     for ds, c, num in uses:
         key = f"{c.removesuffix('_name')}_org_id"
         con.execute(f"ALTER TABLE {q(ds)} ADD COLUMN {q(key)} VARCHAR")
-        nx = (
-            f"CASE WHEN {BAD_NUMBERS.format(n='t.' + num)} THEN NULL ELSE upper(trim(t.{num}::VARCHAR)) END"
-            if num
-            else "NULL"
-        )
         con.execute(
             f"UPDATE {q(ds)} t SET {q(key)} = o.org_id FROM organisation_names o WHERE o.name = t.{q(c)} "
-            f"AND o.company_number IS NOT DISTINCT FROM {nx}"
+            f"AND o.company_number IS NOT DISTINCT FROM {number('t.' + num) if num else 'NULL'} "
+            f"AND (o.publisher IS NULL OR o.publisher = {folder_sql('t._file')})"
         )
         b.columns[ds][key] = "VARCHAR"
-    for reg in registries:
-        _registry(b, reg, norm)
+    if known:
+        path = readers.sql_str(str(register.path(b.ws)))
+        con.execute(f"ATTACH '{path}' AS reg (READ_ONLY)")
+        con.execute(
+            "CREATE TABLE registered_companies AS SELECT c.* FROM reg.companies c WHERE number IN "
+            "(SELECT company_number FROM organisations UNION SELECT likely_company_number FROM organisations)"
+            " ORDER BY number"
+        )
+        con.execute("DETACH reg")
+    for r in registries:
+        _registry(b, r, norm)
 
 
-def _suggest(b: Builder, norms: dict, label: dict, find, numbers: dict) -> None:
-    """Near matches become questions. They are never applied automatically."""
-    items = sorted((n, k) for k, n in norms.items())
+def _number(root: tuple, up: dict, find) -> str | None:
+    if root[0] == "num":  # "num" sorts after "norm", so a joined group may have either as its root
+        return root[1]
+    return next((k[1] for k in up if k[0] == "num" and find(k) == root), None)
+
+
+class Register:
+    """What the official register says about the names and numbers in use."""
+
+    def __init__(self) -> None:
+        self.exact: dict[str, str] = {}  # current registered name, held by one company
+        self.likely: dict[str, tuple[str, str]] = {}  # good leads that are wrong too often to accept
+        self.numbers: set[str] = set()
+
+
+def _look_up(b: Builder, norms: list[str], numbers: list[str]) -> Register:
+    r = Register()
+    path = register.path(b.ws)
+    if not path or not norms:
+        return r
+    con = b.con
+    con.execute(f"ATTACH '{readers.sql_str(str(path))}' AS reg (READ_ONLY)")
+    con.execute("CREATE TEMP TABLE wanted(norm VARCHAR, core VARCHAR, bare BOOLEAN, number VARCHAR)")
+    b.insert("wanted", [(n, org_core(n), org_core(n) == n, None) for n in norms])
+    b.insert("wanted", [(None, None, None, n.zfill(8)) for n in numbers])
+    r.numbers = {
+        n
+        for (n,) in con.execute(
+            "SELECT number FROM reg.companies WHERE number IN (SELECT number FROM wanted)"
+        ).fetchall()
+    }
+    suffix = "( (" + "|".join(sorted(ORG_SUFFIX)) + "))+$"
+    con.execute(f"""CREATE TEMP TABLE near AS SELECT norm, number, former, regexp_replace(norm, '{suffix}', '') AS core
+        FROM reg.names WHERE norm IN (SELECT norm FROM wanted)
+           OR regexp_replace(norm, '{suffix}', '') IN (SELECT core FROM wanted WHERE bare)""")
+    r.exact = dict(
+        con.execute("""SELECT norm, min(number) FROM near WHERE NOT former AND norm IN (SELECT norm FROM wanted)
+                       GROUP BY 1 HAVING count(DISTINCT number) = 1""").fetchall()
+    )
+    for nrm, num, why in con.execute("""
+        WITH f AS (SELECT norm, min(number) AS number FROM near WHERE former GROUP BY 1 HAVING count(DISTINCT number)=1),
+             c AS (SELECT core, min(number) AS number FROM near GROUP BY 1 HAVING count(DISTINCT number) = 1)
+        SELECT w.norm, coalesce(f.number, c.number), CASE WHEN f.number IS NOT NULL THEN 'previous name of this company'
+               ELSE 'only registered company with this name, before Ltd or similar' END
+        FROM wanted w LEFT JOIN f USING(norm) LEFT JOIN c ON c.core = w.core AND w.bare
+        WHERE coalesce(f.number, c.number) IS NOT NULL""").fetchall():
+        if nrm not in r.exact:
+            r.likely[nrm] = (num, why)
+    con.execute("DROP TABLE near; DROP TABLE wanted; DETACH reg")
+    return r
+
+
+def _same_code(b, uses, spot, where, clean, join, distinct, find, known) -> None:
+    """One publisher's own supplier code on two similar names is good evidence. Alone it is not: codes get reused."""
+    from .build import q
+
+    for ds, c, num in uses:
+        for code in [x for x in b.columns[ds] if CODES.match(x)]:
+            n = (
+                f"CASE WHEN {BAD_NUMBERS.format(n=num)} THEN NULL ELSE upper(trim({num}::VARCHAR)) END"
+                if num
+                else "NULL"
+            )
+            rows = b.con.execute(
+                f"SELECT f, code, list(DISTINCT {{'name': name, 'num': num}}) FROM (SELECT {folder_sql('_file')} AS f, "
+                f"{q(code)}::VARCHAR AS code, {q(c)} AS name, {n} AS num FROM {q(ds)}) "
+                "WHERE code IS NOT NULL AND name IS NOT NULL GROUP BY 1, 2 HAVING count(DISTINCT name) BETWEEN 2 AND 50 "
+                "ORDER BY 1, 2"
+            ).fetchall()
+            for f, _, seen in rows:
+                nodes = sorted(
+                    {(clean[x["name"]], where[spot[(x["name"], x["num"], f)]]) for x in seen if clean[x["name"]]}
+                )
+                for i, (na, ka) in enumerate(nodes):
+                    for nb, kb in nodes[i + 1 :]:
+                        if find(ka) == find(kb) or distinct(ka, kb):
+                            continue
+                        ca, cb = org_core(na), org_core(nb)
+                        longer = min(len(ca), len(cb)) >= 6 and (
+                            f"{ca} ".startswith(f"{cb} ") or f"{cb} ".startswith(f"{ca} ")
+                        )
+                        if longer or fuzz.token_sort_ratio(ca, cb) >= 85:
+                            join(ka, kb, "same supplier code at one publisher and a similar name")
+
+
+def _candidates(b: Builder, norms: dict, label: dict, find, distinct, join) -> None:
+    """Near matches. Each is ruled out by the register, or listed as possible. None is accepted on likeness alone."""
+    b.con.execute(
+        "CREATE TABLE _meta.org_candidates(name_a VARCHAR, name_b VARCHAR, reason VARCHAR, likeness DOUBLE, "
+        "records BIGINT, outcome VARCHAR, key VARCHAR)"
+    )
+    items = sorted(((n, k) for k, n in norms.items()), key=lambda x: (x[0], x[1]))
     if len(items) > MAX_FUZZY:
         b.review(
             "org_fuzzy_skipped",
@@ -169,30 +354,68 @@ def _suggest(b: Builder, norms: dict, label: dict, find, numbers: dict) -> None:
             "Resolve by number instead.",
         )
         return
-    decided = b.dec["org_match"]
+    decided, policy = b.dec["org_match"], b.dec["org_policy"]
+    rows, seen, agreed = [], set(), []
     for i, j, score in _near([n for n, _ in items]):
         (na, ka), (nb, kb) = items[i], items[j]
-        if find(ka) == find(kb) or ka[0] == kb[0] == "num" or "split" in (ka[0], kb[0]):
-            continue  # different registration numbers: different companies
         pair = "|".join(sorted((na, nb)))
-        if pair in decided:
+        if na == nb or pair in seen or "split" in (ka[0], kb[0]):
             continue
-        why = {
-            SAME_CORE: "they differ only in legal form",
-            EXTENDS: "one name extends the other, which may be a branch",
-        }.get(score, f"the names are {score:.0f}% alike")
+        seen.add(pair)
+        why = {SAME_CORE: "legal_form", EXTENDS: "longer_name"}.get(score, "spelling")
+        if find(ka) == find(kb):
+            outcome = "same"
+        elif pair in decided:
+            outcome = "same" if decided[pair] else "different: your decision"
+        elif distinct(ka, kb):
+            outcome = "different: two registered companies"
+        elif policy.get(why):
+            outcome = "same: your rule"
+            agreed.append((ka, kb))
+        else:
+            outcome = "possible"
+        a, z = label[ka][1], label[kb][1]
+        rows.append((a, z, why, max(score, 0) or None, label[ka][0] + label[kb][0], outcome, pair))
+    for ka, kb in agreed:
+        if not distinct(ka, kb):  # an earlier link may have shown that they are two companies
+            join(ka, kb, "your rule for similar names")
+    b.insert("_meta.org_candidates", rows)
+    text = {
+        "legal_form": ("differ only by Ltd, plc or similar", "Treat a name without Ltd as the company with it?"),
+        "spelling": ("are spelled almost the same", "Treat near-identical spellings as one organisation?"),
+    }
+    for why, (what, title) in text.items():
+        left = [r for r in rows if r[2] == why and r[5] == "possible"]
+        if not left or why in policy:
+            continue
+        left.sort(key=lambda r: (-r[4], r[0]))
         b.review(
-            "org_match",
-            pair,
-            f"{label[ka][1]} = {label[kb][1]}?",
-            f"Kept separate because {why} and no shared identifier proves a match.",
-            "Confirm only if you know they are the same.",
-            label[ka][0] + label[kb][0],
-            None,
+            "org_policy",
+            why,
+            title,
+            f"{len(left):,} pairs of supplier names {what}. Nothing in the files or the company register proves "
+            f"they match, so they are separate. In public contract notices {RATES[why]} of such pairs were one company.",
+            "One answer covers them all. You can still answer a single pair in the list below.",
+            sum(r[4] for r in left),
+            [f"{r[0]} = {r[1]}" for r in left],
             [
-                dict(label="Same organisation", kind="org_match", key=pair, value=True),
-                dict(label="Different", kind="org_match", key=pair, value=False),
+                dict(label="Treat as the same", kind="org_policy", key=why, value=True),
+                dict(label="Keep separate", kind="org_policy", key=why, value=False),
             ],
+        )
+    longer = [r for r in rows if r[2] == "longer_name" and r[5] == "possible"]
+    if longer:
+        longer.sort(key=lambda r: (-r[4], r[0]))
+        b.review(
+            "org_related",
+            "all",
+            f"{len(longer):,} names extend another name",
+            "The longer one may be a branch, a site or an unrelated organisation, and in public contract notices 17% "
+            "were different companies. They are separate, and totals per "
+            "organisation do not include each other.",
+            "Nothing, unless you need them combined. Join any pair from the list of possible matches.",
+            sum(r[4] for r in longer),
+            [f"{r[0]} / {r[1]}" for r in longer],
         )
 
 

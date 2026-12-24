@@ -50,6 +50,8 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
             "crn",
             "company registration no",
             "reg no",
+            "comp reg no",
+            "companies house number",
         ],
     ),
     "publisher_name": (
@@ -89,6 +91,7 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
             "spend",
             "paid amount",
             "transaction value",
+            "invoice amount",
         ],
     ),
     "net_amount": (
@@ -148,6 +151,23 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
             "expenditure type",
             "purpose of expenditure",
             "purpose",
+        ],
+    ),
+    "supplier_id": (
+        None,
+        None,
+        [
+            "supplier id",
+            "supplier number",
+            "supplier no",
+            "supplier code",
+            "vendor id",
+            "vendor number",
+            "vendor no",
+            "vendor code",
+            "creditor number",
+            "creditor no",
+            "creditor id",
         ],
     ),
     "transaction_ref": (
@@ -215,6 +235,12 @@ def map_columns(
         known = LOOKUP.get(p) or next((c for rx, c in VAT_BASIS if rx.search(p)), None)
         if p in ("organisation name", "organization name") and pays_someone:
             known = "publisher_name"  # the supplier has its own column, so this is who is paying
+        if not known and not choice:  # "suppllier id" is a misspelling, not a new column
+            near = {c for c in CONCEPTS if one_letter_apart(slug(n), c) and compatible(CONCEPTS[c][0], k)}
+            if len(near) == 1 and not near & {LOOKUP.get(phrase(x)) for x in names}:
+                keys.append(near.pop())
+                how.append("spelling")
+                continue
         if choice:
             key, why = slug(choice), "decision"
         elif known and compatible(CONCEPTS[known][0], k):

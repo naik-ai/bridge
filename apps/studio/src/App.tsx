@@ -35,7 +35,7 @@ export function App() {
   const built = Boolean(s?.summary);
   const graph = useQuery({ queryKey: ['graph', s?.built_at], queryFn: () => get<Graph>('/api/graph'), enabled: built });
   const reviews = useQuery({ queryKey: ['reviews', s?.built_at], queryFn: () => get<Review[]>('/api/reviews'), enabled: built });
-  const open = reviews.data?.filter((r) => !r.decided).length ?? 0;
+  const open = reviews.data?.filter((r) => r.options.length > 0 && !r.decided).length ?? 0;
 
   const wasRunning = useRef(false);
   useEffect(() => {

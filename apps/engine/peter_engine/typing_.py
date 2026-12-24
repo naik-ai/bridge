@@ -82,6 +82,7 @@ NUMBER_METRICS = {
     "comma": "{k} AND {c} IS NOT NULL",
     "frac": "{k} AND regexp_matches({p}, '[.eE]')",
     "exp": "regexp_matches({p}, '[eE]')",
+    "part": "regexp_matches({p}, '[.eE]') AND try_cast({p} AS DOUBLE) % 1 <> 0",
     # More than 4 decimals that mean something. Excel stores 929548.94 as 929548.9400000003, which does not count.
     "fine": r"regexp_matches({p}, '\.\d{{5,}}') AND abs(try_cast({p} AS DOUBLE) - round(try_cast({p} AS DOUBLE), 4)) > 1e-7",
 }
@@ -157,6 +158,8 @@ def decide(p: dict, header: str) -> Kind:
     # Identifiers are text even when every value is a digit: 00123 is not 123.
     if p["lead0"] or p["big"] or (ID_NAME.search(header) and not p["frac"] and not p["money"] and p["dot"] < n):
         return Kind("text")
+    if p["exp"] and not p["part"] and p["dot"] == n and ID_NAME.search(header):
+        return Kind("integer", "sci", clean=True)  # Excel shows long codes as 3.00000021632331E14
     if p["dot"] >= THRESHOLD * n and p["dot"] >= p["comma"]:
         if not p["frac"] and not p["money"]:
             return Kind("integer", "dot", clean=p["dot"] == n)
@@ -177,6 +180,8 @@ def cast_sql(c: str, k: Kind, target: str) -> str:
         return f"CASE WHEN blank({c}) THEN NULL ELSE regexp_replace(trim({c}), '\\s+', ' ', 'g') END"
     if target in ("BIGINT", "DECIMAL(24,4)", "DOUBLE"):
         num = f"num_{'comma' if k.fmt == 'comma' else 'dot'}({c})"
+        if k.fmt == "sci":
+            return f"try_cast(try_cast({num} AS DOUBLE) AS {target})"
         src = num if target != "BIGINT" else f"CASE WHEN NOT regexp_matches({num}, '[.eE]') THEN {num} END"
         return f"try_cast({src} AS {target})"
     if target in ("DATE", "TIMESTAMP"):

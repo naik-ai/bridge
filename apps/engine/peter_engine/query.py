@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 
-from .build import q
+from .build import RESERVED, q
 from .readers import sql_str
 from .store import Workspace
 
@@ -60,7 +60,7 @@ def tables(con: duckdb.DuckDBPyConnection) -> list[dict]:
             {
                 "name": t,
                 "rows": con.execute(f"SELECT count(*) FROM {q(t)}").fetchone()[0],
-                "derived": t in ("organisations", "organisation_names"),
+                "derived": t in RESERVED,
                 "output": t in made,
                 "columns": [{"name": c, "type": ty} for c, ty in cols if c not in INTERNAL],
             }
@@ -259,6 +259,34 @@ def reviews(ws: Workspace) -> list[dict]:
         r["options"], r["evidence"] = json.loads(r["options"]), json.loads(r["evidence"] or "null")
         r["decided"] = any(o["key"] in active[o["kind"]] for o in r["options"])
     return rows
+
+
+def org_candidates(
+    ws: Workspace, outcome: str = "possible", search: str = "", offset: int = 0, limit: int = 50
+) -> dict:
+    """Similar names and what became of each pair, most used first."""
+    con = connect(ws)
+    try:
+        if not con.execute("SELECT 1 FROM duckdb_tables() WHERE table_name='org_candidates'").fetchone():
+            return {"total": 0, "outcomes": {}, "rows": []}
+        outcomes = dict(
+            con.execute("SELECT outcome, count(*) FROM _meta.org_candidates GROUP BY 1 ORDER BY 1").fetchall()
+        )
+        where = "outcome = ? AND (contains(lower(name_a), lower(?)) OR contains(lower(name_b), lower(?)))"
+        args = [outcome, search, search]
+        total = con.execute(f"SELECT count(*) FROM _meta.org_candidates WHERE {where}", args).fetchone()[0]
+        rows = dicts(
+            con.execute(
+                f"SELECT * FROM _meta.org_candidates WHERE {where} ORDER BY records DESC, name_a, name_b LIMIT ? OFFSET ?",
+                [*args, min(limit, MAX_PAGE), offset],
+            )
+        )
+    finally:
+        con.close()
+    decided = ws.active()["org_match"]
+    for r in rows:
+        r["decided"] = decided.get(r["key"])
+    return {"total": total, "outcomes": outcomes, "rows": rows}
 
 
 def run_sql(ws: Workspace, sql: str, limit: int = 500, timeout: float = 20.0) -> dict:

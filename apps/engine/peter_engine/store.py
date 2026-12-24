@@ -45,6 +45,8 @@ DECISION_KINDS = {
     "date_order",
     "org_match",
     "org_split",
+    "org_policy",
+    "same_role",
     "overlap",
     "output",
     "extract",

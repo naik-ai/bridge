@@ -39,7 +39,7 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
   const folders = [...new Set(graph.layouts.flatMap((l) => l.folders))];
   for (const f of folders) {
     const inside = graph.files.filter((x) => x.path.split('!')[0]!.replace(/\/[^/]*$/, '') === f && x.status !== 'archive');
-    const bad = inside.filter((x) => !['parsed', 'duplicate'].includes(x.status)).length;
+    const bad = inside.filter((x) => !['parsed', 'duplicate', 'register'].includes(x.status)).length;
     add(`s:${f}`, { kind: 'source', title: f.split('/').slice(-2).join('/'), ref: f, lines: [plural(inside.length, 'file')], warn: bad ? `${bad} not loaded` : undefined });
   }
   for (const l of graph.layouts) {
@@ -92,7 +92,7 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
 export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; reviews: Review[]; onAsk: (q: string) => void; onOpen: (t: string) => void }) {
   const { nodes, edges } = useMemo(() => describe(graph), [graph]);
   const [pick, setPick] = useState<Data>();
-  const lost = graph.files.filter((f) => !['parsed', 'duplicate', 'archive', 'replaced'].includes(f.status));
+  const lost = graph.files.filter((f) => !['parsed', 'duplicate', 'archive', 'replaced', 'register'].includes(f.status));
   return (
     <div className="split">
       <div className="canvas">
@@ -118,7 +118,7 @@ export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; revi
           <ul className="plain">{lost.map((f) => <li key={f.id}><b>{f.path}</b><span>{f.reason}</span>{f.status === 'needs_extraction' && f.path.includes('.htm') && <button className="btn" onClick={() => onAsk(`Read the page ${f.path} and turn its main records into a table.`)}>Ask the assistant to read it</button>}</li>)}</ul>
           <h2>Set aside</h2>
           <ul className="plain">{graph.rejected.map((r) => <li key={r.reason}><span>{plural(r.rows, 'row')}: {r.reason.replace(/_/g, ' ')}</span></li>)}</ul>
-          <p className="muted">{plural(reviews.filter((r) => !r.decided).length, 'item')} in Review.</p>
+          <p className="muted">{plural(reviews.filter((r) => r.options.length > 0 && !r.decided).length, 'question')} and {plural(reviews.filter((r) => r.options.length === 0).length, 'note')} in Review.</p>
         </aside>
       )}
     </div>

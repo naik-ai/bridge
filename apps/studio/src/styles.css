@@ -78,3 +78,4 @@ dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--b
   .top { gap: 4px; padding: 0 8px; } .brand { display: none; } .tab { padding: 0 8px; } .tab span:not(.count), .top .btn span { display: none; } .top .btn { width: 36px; padding: 0; justify-content: center; }
   .split:has(.list) { flex-direction: column; } .list { width: 100%; display: flex; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); flex: none; } .list button, .list a { width: auto; white-space: nowrap; } .list h3 { display: none; } .detail.narrow, .legend { display: none; } .gridwrap { min-height: 0; }
 }
+.review article.pair { grid-template-columns: 1fr auto; align-items: center; } .filters select, .filters input { height: 32px; border: 1px solid var(--line); border-radius: 4px; padding: 0 8px; background: var(--bg); color: var(--text); } .filters input { flex: 1; min-width: 160px; }

@@ -18,14 +18,14 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import entities, quality, readers, regions, semantics, typing_
+from . import entities, quality, readers, regions, register, semantics, typing_
 from .store import Workspace, now
 from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
 
 MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
 
-RESERVED = ("organisations", "organisation_names")
+RESERVED = ("organisations", "organisation_names", "registered_companies")
 NESTED = ("json", "xml", "avro", "sql")  # each list or table inside the file has its own meaning
 
 
@@ -101,10 +101,14 @@ def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: Non
             for idx, g in enumerate(grids):
                 gid = f"{stem}_{idx}"
                 n, w = readers.write_grid(g, ws.root / "grids" / f"{gid}.parquet", ws.blob(s["sha"]))
+                companies = register.index(ws, ws.root / "grids" / f"{gid}.parquet", n)
+                if companies:
+                    status, reason = "register", f"Company register: {companies:,} companies, used to look up names"
+                    continue
                 meta = {**g.meta, "header": g.header}
                 parent = None if g.parent is None else f"{stem}_{g.parent}"
                 found.append((gid, s["sha"], idx, g.sheet, g.kind, parent, n, w, json.dumps(meta)))
-            if not any(f[6] for f in found):
+            if status == "parsed" and not any(f[6] for f in found):
                 status, reason = "empty", "No cells with content"
         except readers.Unreadable as e:
             status, reason, found = e.status, str(e), []
@@ -124,6 +128,10 @@ def _folder(p: Part) -> str:
     return Path(p.source["path"].split("!")[0]).parent.name
 
 
+def _folder_path(p: Part) -> str:
+    return Path(p.source["path"].split("!")[0]).parent.as_posix()
+
+
 class Builder:
     def __init__(self, ws: Workspace, progress: Callable[[str], None] = lambda s: None):
         self.ws, self.progress = ws, progress
@@ -131,6 +139,7 @@ class Builder:
         self.parts: list[Part] = []
         self.reviews: dict[str, dict] = {}
         self.unplaced: list[dict] = []
+        self.copies: list[tuple[Part, Part, int]] = []
         self.auto_pages: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
     def review(
@@ -236,6 +245,16 @@ class Builder:
                     "Some bytes do not match the file's text encoding.",
                     "Check the affected names.",
                     meta["undecodable_rows"],
+                )
+            if meta.get("uneven_rows"):
+                self.review(
+                    "uneven_rows",
+                    g["id"],
+                    f"Some lines are too short in {where}",
+                    "At least one line has fewer columns than the rest, often because a line break was published inside "
+                    "a value. Its missing columns are empty.",
+                    "Nothing, unless those records matter.",
+                    1,
                 )
             if meta.get("auto"):
                 self.auto_pages[
@@ -504,7 +523,7 @@ class Builder:
                 name = f"{name}_summary"  # a pivot table: totals of records that are usually listed elsewhere
             if name in reserved:
                 name = f"{name}_data"
-            if name in ("organisations", "organisation_names"):
+            if name in RESERVED:
                 name = f"source_{name}"
             base, i = name, 2
             while name in self.datasets:
@@ -601,23 +620,43 @@ class Builder:
                                 seen.add((x, y))
                                 self._ask_same(ds, x, y, fams, fa, fb, "Their names differ by one letter.")
             for role in ("date", "number", "reference"):
-                own = {
-                    f: [
+                holds: dict[str, list[str]] = defaultdict(list)  # column -> layouts where it is the only one
+                for f, p in fams.items():
+                    own = [
                         k
                         for k, t in p.kind_map.items()
                         if (semantics.REFERENCE.search(k) if role == "reference" else semantics._family(t) == role)
                     ]
-                    for f, p in fams.items()
-                }
-                for fa, a in own.items():
-                    for fb, b in own.items():
-                        if fa < fb and len(a) == len(b) == 1 and a != b:
-                            x, y = sorted((a[0], b[0]))
-                            if (x, y) in seen:
-                                continue
-                            seen.add((x, y))
-                            why = f"Each is the only {role} column in its layout of {ds}."
-                            self._ask_same(ds, a[0], b[0], fams, fa, fb, why)
+                    if len(own) == 1:
+                        holds[own[0]].append(f)
+                if len(holds) < 2:
+                    continue
+                key = f"{ds}|{role}"
+                use = self.dec["same_role"].get(key)
+                if use:
+                    if use == "separate":
+                        continue
+                    for k, layouts in holds.items():
+                        for m in (m for f in layouts for m in parts if m.family == f and k != use):
+                            i = m.keys.index(k)
+                            m.keys, m.how = [*m.keys], [*m.how]
+                            m.keys[i], m.how[i] = use, "decision"
+                            m.date_source = {use if x == k else x: v for x, v in m.date_source.items()}
+                    continue
+                size = {k: sum(m.counts.get("record", 0) for m in parts if m.family in fs) for k, fs in holds.items()}
+                names = sorted(size, key=lambda k: (-size[k], k))
+                self.review(
+                    "equivalent",
+                    key,
+                    f"Same meaning? {', '.join(names[:-1])} and {names[-1]}",
+                    f"Each is the only {role} column in its layout of {ds}. That suggests they match but does not "
+                    "prove it, so they are separate columns for now.",
+                    "One answer covers these layouts and later ones.",
+                    sum(size.values()),
+                    [f"{k}: {size[k]:,} records, such as {fams[holds[k][0]].grid['where']}" for k in names],
+                    [dict(label=f"Use one column, {k}", kind="same_role", key=key, value=k) for k in names]
+                    + [dict(label="Keep separate", kind="same_role", key=key, value="separate")],
+                )
 
     def _ask_same(self, ds: str, a: str, b: str, fams: dict, fa: str, fb: str, why: str) -> None:
         x, y = sorted((a, b))
@@ -786,46 +825,72 @@ class Builder:
             by = {p.id: p for p in parts if not p.grid["parent"]}
             if len(by) < 2:
                 continue
-            pairs = self.con.execute(f"""
-                WITH f AS (SELECT DISTINCT _part, _fp FROM {q(ds)}),
-                     rare AS (SELECT _fp FROM f GROUP BY 1 HAVING count(*) BETWEEN 2 AND 20)
-                SELECT a._part, b._part, count(*) FROM f a JOIN f b USING(_fp) JOIN rare USING(_fp)
-                WHERE a._part < b._part GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2""").fetchall()
-            size = dict(self.con.execute(f"SELECT _part, count(DISTINCT _fp) FROM {q(ds)} GROUP BY 1").fetchall())
+            self.con.execute(
+                f"CREATE OR REPLACE TEMP TABLE prints AS SELECT _part, _fp, count(*) n FROM {q(ds)} GROUP BY 1, 2"
+            )
+            size, rows = {}, {}
+            for part, distinct, n in self.con.execute(
+                "SELECT _part, count(*), sum(n) FROM prints GROUP BY 1"
+            ).fetchall():
+                size[part], rows[part] = distinct, int(n)
+            near = [
+                (a, b, n)
+                for a, b, n in self.con.execute("""
+                    WITH rare AS (SELECT _fp FROM prints GROUP BY 1 HAVING count(*) BETWEEN 2 AND 20)
+                    SELECT a._part, b._part, count(*) FROM prints a JOIN prints b USING(_fp) JOIN rare USING(_fp)
+                    WHERE a._part < b._part GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2""").fetchall()
+                if a in by and b in by and min(size[a], size[b]) >= 5 and n / min(size[a], size[b]) >= OVERLAP_AT
+            ]
+            pairs = []
+            if near:
+                self.con.execute("CREATE OR REPLACE TEMP TABLE near_pairs(a VARCHAR, b VARCHAR, n BIGINT)")
+                self.insert("near_pairs", near)
+                pairs = self.con.execute("""
+                    SELECT p.a, p.b, sum(least(x.n, y.n))::BIGINT FROM near_pairs p JOIN prints x ON x._part = p.a
+                    JOIN prints y ON y._part = p.b AND y._fp = x._fp GROUP BY p.a, p.b, p.n ORDER BY p.n DESC, 1, 2
+                    """).fetchall()
+                self.con.execute("DROP TABLE near_pairs")
+            self.con.execute("DROP TABLE prints")
             rank = {p.id: (p.source["id"], p.id) for p in parts}
-            for a, b, n in pairs:
-                if a not in by or b not in by or min(size[a], size[b]) < 5:
-                    continue
-                share = n / min(size[a], size[b])
-                if share < OVERLAP_AT:
-                    continue
+            ask: dict[tuple[str, str], list[dict]] = defaultdict(list)
+            for a, b, common in pairs:
                 old, new = sorted((a, b), key=lambda x: rank[x])
-                pair = f"{old}|{new}"
-                choice = self.dec["overlap"].get(pair)
-                if choice == "both":
+                pair, folder = f"{old}|{new}", tuple(_folder_path(by[x]) for x in (old, new))
+                choice = self.dec["overlap"].get(pair) or self.dec["overlap"].get("|".join(("folder", *folder)))
+                if choice == "both" or by[old].held or by[new].held:
                     continue
-                if by[old].held or by[new].held:
-                    continue
-                drop, keep = (old, new) if choice == "newer" else (new, old)
+                inside = common == rows[new], common == rows[old]
+                if not choice and any(inside):  # every record is in the other file, so holding it loses nothing
+                    drop, keep = (new, old) if inside[0] else (old, new)
+                    self.copies.append((by[drop], by[keep], rows[drop]))
+                else:
+                    drop, keep = (old, new) if choice == "newer" else (new, old)
                 by[drop].held = keep
-                names = {x: by[x].grid["where"].split("/")[-1] for x in (old, new)}
-                opts = [
-                    dict(label=f"Use {names[old]}", kind="overlap", key=pair, value="older"),
-                    dict(label=f"Use {names[new]}", kind="overlap", key=pair, value="newer"),
-                    dict(label="Load both", kind="overlap", key=pair, value="both"),
-                ]
-                if not choice:
-                    self.review(
-                        "overlap",
-                        pair,
-                        "Same records in two files",
-                        f"{share:.0%} of records in {by[new].grid['where']} also appear in "
-                        f"{by[old].grid['where']}. The second is held back so nothing is counted twice.",
-                        "Use whichever file is the corrected version.",
-                        size[drop],
-                        None,
-                        opts,
-                    )
+                if not choice and not any(inside):
+                    ask[folder].append(dict(old=old, new=new, only_old=rows[old] - common, only_new=rows[new] - common))
+            for folder, found in ask.items():
+                one = len(found) == 1
+                key = f"{found[0]['old']}|{found[0]['new']}" if one else "|".join(("folder", *folder))
+                where = lambda x: by[x].grid["where"].split("/")[-1]
+                self.review(
+                    "overlap",
+                    key,
+                    "Two versions of the same file" if one else f"{len(found)} pairs of files are two versions",
+                    f"Nearly all records are in both files, but {sum(f['only_old'] for f in found):,} are only in the "
+                    f"earlier one and {sum(f['only_new'] for f in found):,} only in the later one. The later file is "
+                    "held back so nothing is counted twice.",
+                    "Use the corrected version." + ("" if one else " One answer covers every pair, and later ones."),
+                    sum(f["only_new"] for f in found),
+                    [
+                        f"{where(f['old'])} ({f['only_old']} only here) / {where(f['new'])} ({f['only_new']})"
+                        for f in found
+                    ],
+                    [
+                        dict(label="Use the earlier file", kind="overlap", key=key, value="older"),
+                        dict(label="Use the later file", kind="overlap", key=key, value="newer"),
+                        dict(label="Load both", kind="overlap", key=key, value="both"),
+                    ],
+                )
             held = [p for p in by.values() if p.held]
             for p in held:
                 self.con.execute(
@@ -834,6 +899,17 @@ class Builder:
                     f"WHERE _part='{p.id}'"
                 )
                 self.con.execute(f"DELETE FROM {q(ds)} WHERE _part='{p.id}'")
+        if self.copies:
+            self.review(
+                "copies",
+                "all",
+                f"{len(self.copies):,} files or sheets repeat another one",
+                "Every record in them is also in the file named beside them, so they were held back and nothing was "
+                "counted twice.",
+                "Nothing.",
+                sum(n for _, _, n in self.copies),
+                [f"{d.grid['where']} = {k.grid['where']}" for d, k, _ in self.copies],
+            )
         # Nested JSON rows follow their parent.
         for _ in range(8):
             moved = 0
@@ -1003,7 +1079,7 @@ class Builder:
                 for s in self.ws.rows("SELECT * FROM sources ORDER BY id")
             ],
         )
-        for s in self.ws.rows("SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive')"):
+        for s in self.ws.rows("SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive','register')"):
             self.review(
                 "file",
                 str(s["id"]),

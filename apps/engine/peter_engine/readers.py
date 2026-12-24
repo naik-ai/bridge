@@ -10,6 +10,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -112,13 +113,9 @@ def read_delimited(path: Path, ext: str) -> list[Grid]:
     meta = {"encoding": enc, "delimiter": delim}
     if path.stat().st_size > LARGE_CSV and enc == "utf-8-sig":
         width = max(len(r) for r in csv.reader(sample, delimiter=delim))
-        cols = ", ".join(f"'c{i}': 'VARCHAR'" for i in range(width))
-        sql = (
-            f"SELECT row_number() OVER () AS _row, NULL::INT AS _page, NULL::BIGINT AS _parent, * "
-            f"FROM read_csv('{sql_str(path)}', columns={{{cols}}}, auto_detect=false, header=false, "
-            f"delim='{delim}', quote='\"', escape='\"')"
-        )
-        return [Grid("", "csv", parquet_sql=sql, meta={**meta, "width": width, "fallback": True})]
+        return [Grid("", "csv", meta={**meta, "width": width, "large": True})]
+    if path.stat().st_size > LARGE_CSV:
+        return [Grid("", "csv", meta={**meta, "large": True})]
     return [_python_csv(path, enc, delim, meta)]
 
 
@@ -375,19 +372,62 @@ def sniff_ext(path: Path, ext: str) -> str:
     return ext
 
 
+def _large_csv(g: Grid, out: Path, source: Path) -> tuple[int, int]:
+    """Big files never sit in memory. The fast reader is tried first, then once more allowing short lines, and
+    then a slower reader that accepts anything."""
+    width = g.meta.pop("width", None)
+    g.meta.pop("large")
+    enc, delim = g.meta["encoding"], g.meta["delimiter"]
+    if width:
+        cols = lambda n: ", ".join(f"'c{i}': 'VARCHAR'" for i in range(n))
+        for uneven in (False, True):
+            con = duckdb.connect()
+            try:
+                con.execute(
+                    f"COPY (SELECT row_number() OVER () AS _row, NULL::INT AS _page, NULL::BIGINT AS _parent, * "
+                    f"FROM read_csv('{sql_str(source)}', columns={{{cols(width)}}}, auto_detect=false, header=false, "
+                    f"null_padding={uneven}, delim='{delim}', quote='\"', escape='\"')) "
+                    f"TO '{sql_str(out)}' (FORMAT parquet)"
+                )
+                if uneven:
+                    g.meta["uneven_rows"] = True
+                return con.execute(f"SELECT count(*) FROM '{sql_str(out)}'").fetchone()[0], width
+            except duckdb.Error:
+                continue
+            finally:
+                con.close()
+
+    def lines() -> Iterator[list[str]]:
+        with source.open(encoding=enc, errors="replace", newline="") as f:
+            yield from csv.reader((ln.replace("\0", "") for ln in f), delimiter=delim)
+
+    width = max((len(r) for r in lines()), default=0)
+    names = ["_row", "_page", "_parent", *(f"c{i}" for i in range(width))]
+    schema = pa.schema(list(zip(names, [pa.int64(), pa.int32(), pa.int64(), *[pa.string()] * width])))
+    n = bad = 0
+    with pq.ParquetWriter(out, schema) as w:
+        source_rows = lines()
+        while batch := list(islice(source_rows, 50_000)):
+            bad += sum(any("\ufffd" in c for c in r) for r in batch)
+            k = len(batch)
+            data = [range(n + 1, n + k + 1), [None] * k, [None] * k]
+            data += [[text(r[i]) if i < len(r) else None for r in batch] for i in range(width)]
+            w.write_table(pa.table([pa.array(d, t) for d, t in zip(data, schema.types)], schema=schema))
+            n += k
+    if bad:
+        g.meta["undecodable_rows"] = bad
+    return n, width
+
+
 def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
     """Persist a grid as text-only parquet and return (rows, columns)."""
+    if g.meta.get("large"):
+        return _large_csv(g, out, source)
     if g.parquet_sql:
         con = duckdb.connect()
         try:
             con.execute(f"COPY ({g.parquet_sql}) TO '{sql_str(out)}' (FORMAT parquet)")
-            n = con.execute(f"SELECT count(*) FROM '{sql_str(out)}'").fetchone()[0]
-            return n, g.meta["width"]
-        except duckdb.Error:
-            if not g.meta.get("fallback"):
-                raise
-            slow = _python_csv(source, g.meta["encoding"], g.meta["delimiter"], g.meta)
-            g.rows, g.row_no, g.meta = slow.rows, slow.row_no, slow.meta
+            return con.execute(f"SELECT count(*) FROM '{sql_str(out)}'").fetchone()[0], g.meta["width"]
         finally:
             con.close()
     rows, n = g.rows or [], len(g.rows or [])
