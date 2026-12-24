@@ -66,6 +66,21 @@ class PageReq(BaseModel):
     filters: list[dict] = []
 
 
+class FileRef(BaseModel):
+    id: int
+
+
+class Setting(BaseModel):
+    name: str
+    value: int
+
+
+class Assign(BaseModel):
+    review: str
+    who: str = ""
+    note: str = ""
+
+
 class Chat(BaseModel):
     messages: list[dict]
 
@@ -73,6 +88,9 @@ class Chat(BaseModel):
 class Pg(BaseModel):
     dsn: str
     schema_name: str = "peter"
+
+
+BUILDING = threading.Lock()  # a build uses every core, so workspaces that share a server take turns
 
 
 class Job:
@@ -93,7 +111,9 @@ class Job:
     def _run(self) -> None:
         err = None
         try:
-            build.update(self.ws, lambda s: self.state.update(step=s))
+            self.state.update(step="Waiting for another build to finish")
+            with BUILDING:
+                build.update(self.ws, lambda s: self.state.update(step=s))
         except Exception as e:  # shown to the user
             err = f"{type(e).__name__}: {e}"
         self.state = {"running": False, "step": "", "error": err}
@@ -113,14 +133,18 @@ def clean(v: Any) -> Any:
     return str(v)
 
 
-def create(root: str | Path, ui: Path | None = None) -> FastAPI:
+def create(root: str | Path, ui: Path | None = None, shared: bool = False) -> FastAPI:
+    """The application for one workspace. With `shared`, the caller has already checked who is asking."""
     ws, app = Workspace(root), FastAPI(title="Peter engine")
-    job = Job(ws)
+    job = app.state.job = Job(ws)
+    author = lambda req: req.scope.get("peter_user", "user")
     ok = lambda v: JSONResponse(clean(v))
 
     @app.middleware("http")
     async def local_only(req: Request, call_next):
         # Stops other websites from reaching this server through the browser.
+        if shared:
+            return await call_next(req)
         host = (req.headers.get("host") or "").rsplit(":", 1)[0]
         origin = req.headers.get("origin")
         if host not in LOCAL or (origin and origin.split("//")[-1].rsplit(":", 1)[0] not in LOCAL):
@@ -143,6 +167,10 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
     async def bad_sql(_: Request, e: duckdb.Error):
         return JSONResponse({"detail": str(e)}, 422)
 
+    @app.get("/api/account")
+    def account():
+        return ok({"shared": False, "me": None, "orgs": []})
+
     @app.get("/api/state")
     def state():
         b = ws.latest_build()
@@ -154,12 +182,13 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
         )
         return ok(
             {
-                "workspace": str(ws.root),
+                "workspace": "" if shared else str(ws.root),
+                "keep_builds": ws.setting("keep_builds"),
                 "job": job.state,
                 "summary": b and b["summary"],
                 "pending": pending,
                 "built_at": b and b["created_at"],
-                "stale": bool(stale) or pending > 0,
+                "stale": bool(stale) or pending > 0 or bool(ws.rows("SELECT 1 FROM settings WHERE name='purge'")),
                 "agent": agent.about(),
             }
         )
@@ -214,6 +243,26 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
                 shutil.move(base, stage)
                 return ok(ws.add_path(stage))
 
+    @app.post("/api/files/delete")
+    def delete_file(f: FileRef, req: Request):
+        if job.state["running"]:
+            raise HTTPException(409, "A build is running. Wait for it to finish.")
+        return ok({"deleted": ws.delete(f.id, author(req))})
+
+    @app.post("/api/settings")
+    def set_setting(s: Setting):
+        ws.set_setting(s.name, s.value)
+        return ok({"ok": True})
+
+    @app.get("/api/assignments")
+    def assignments():
+        return ok(ws.rows("SELECT * FROM assignments"))
+
+    @app.post("/api/assignments")
+    def assign(a: Assign, req: Request):
+        ws.assign(a.review, a.who, a.note, author(req))
+        return ok({"ok": True})
+
     @app.post("/api/build")
     def start_build():
         return ok({"started": job.start()})
@@ -265,8 +314,8 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
         return ok(ws.rows("SELECT * FROM decisions ORDER BY id DESC"))
 
     @app.post("/api/decisions")
-    def decide(d: Decision):
-        return ok({"id": ws.decide(d.kind, d.key, d.value, note=d.note)})
+    def decide(d: Decision, req: Request):
+        return ok({"id": ws.decide(d.kind, d.key, d.value, author=author(req), note=d.note)})
 
     @app.post("/api/decisions/{decision_id}/{action}")
     def resolve(decision_id: int, action: str):

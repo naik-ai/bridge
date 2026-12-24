@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS reads(source INTEGER PRIMARY KEY, recipe TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS members(archive TEXT NOT NULL, source INTEGER NOT NULL, PRIMARY KEY(archive, source));
 CREATE TABLE IF NOT EXISTS queries(name TEXT PRIMARY KEY, sql TEXT NOT NULL, saved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS changes(build TEXT PRIMARY KEY, since TEXT NOT NULL, report TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS assignments(
+  review TEXT PRIMARY KEY, who TEXT NOT NULL, note TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS builds(
   id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, file TEXT NOT NULL, summary TEXT NOT NULL);
 """
@@ -63,6 +66,7 @@ MAX_ARCHIVE_BYTES = 20 * 1024**3
 MAX_ARCHIVE_RATIO = 200
 MAIL = ("eml", "msg", "mbox")
 OPENED = ("gz", "tgz", "tar", "zip", *MAIL)
+SETTINGS = {"keep_builds": 10}
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 
@@ -73,6 +77,10 @@ def now() -> str:
 def sha256(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _glob(s: str) -> str:
+    return "".join(f"[{c}]" if c in "*?[" else c for c in s)
 
 
 def _output(name: str, spec: Any) -> tuple[str, dict]:
@@ -148,7 +156,7 @@ class Workspace:
                     c.execute("UPDATE sources SET status='pending', reason=NULL WHERE id=?", (row["id"],))
             old = c.execute(
                 "SELECT s.id, s.sha FROM origins o JOIN sources s ON s.id=o.source "
-                "WHERE (o.origin=? OR substr(o.origin, 1, ?)=?) AND s.status!='replaced'",
+                "WHERE (o.origin=? OR substr(o.origin, 1, ?)=?) AND s.status NOT IN ('replaced','deleted')",
                 (origin, len(origin) + 1, origin + "!"),
             ).fetchall()
             for r in old:
@@ -163,7 +171,7 @@ class Workspace:
                 c.execute(
                     "UPDATE sources SET status='pending', reason=NULL WHERE id=(SELECT id FROM sources WHERE sha=? "
                     "AND status='duplicate' AND NOT EXISTS (SELECT 1 FROM sources WHERE sha=? "
-                    "AND status NOT IN ('duplicate','replaced')) ORDER BY id LIMIT 1)",
+                    "AND status NOT IN ('duplicate','replaced','deleted')) ORDER BY id LIMIT 1)",
                     (r["sha"], r["sha"]),
                 )
         return own
@@ -192,7 +200,7 @@ class Workspace:
 
         r = self.rows(
             "SELECT s.sha, coalesce(p.url, s.path) AS label FROM sources s LEFT JOIN pages p ON p.source=s.id "
-            "WHERE (p.url=? OR s.path=?) AND s.ext IN ('html','htm') AND s.status!='replaced' ORDER BY s.id DESC LIMIT 1",
+            "WHERE (p.url=? OR s.path=?) AND s.ext IN ('html','htm') AND s.status NOT IN ('replaced','deleted') ORDER BY s.id DESC LIMIT 1",
             page,
             page,
         )
@@ -217,6 +225,8 @@ class Workspace:
             counts["failed"] += 1
             return
         self._touched.append((name, sha))
+        with self.db() as c:  # a file that was deleted and is added again starts afresh
+            c.execute("DELETE FROM sources WHERE path=? AND sha=? AND status='deleted'", (name, sha))
         if self.rows("SELECT 1 FROM sources WHERE path=? AND sha=?", name, sha):
             counts["already_known"] += 1
             if ext in OPENED:  # what is inside is known too
@@ -228,7 +238,9 @@ class Workspace:
                     if r["path"].startswith(name + "!")
                 ]
             return
-        twin = self.rows("SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced') LIMIT 1", sha)
+        twin = self.rows(
+            "SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced','deleted') LIMIT 1", sha
+        )
         dest = self.blob(sha)
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -347,6 +359,86 @@ class Workspace:
                     take(src, PurePosixPath(name).name.removesuffix(".gz"))
         except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
             fail(f"Corrupt archive: {e}")
+
+    # ---- keeping and deleting ----------------------------------------------
+    def setting(self, name: str) -> int:
+        r = self.rows("SELECT value FROM settings WHERE name=?", name)
+        return int(r[0]["value"]) if r else SETTINGS[name]
+
+    def set_setting(self, name: str, value: int) -> None:
+        if name not in SETTINGS or not isinstance(value, int) or not 1 <= value <= 10_000:
+            raise ValueError("Enter a number from 1 to 10,000")
+        with self.db() as c:
+            c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (name, str(value)))
+
+    def delete(self, source: int, by: str = "user") -> int:
+        """Remove a file's contents for good, with everything opened from it. Its name stays, marked as deleted.
+        Databases built from it go when the next one is ready."""
+        found = self.rows("SELECT * FROM sources WHERE id=?", source)
+        if not found or found[0]["status"] == "deleted":
+            raise KeyError(source)
+        if "!" in found[0]["path"]:
+            raise ValueError(f"This came inside {found[0]['path'].split('!')[0]}. Delete that file instead.")
+        path = found[0]["path"]
+        with self.db() as c:
+            gone = c.execute(
+                "SELECT id, sha FROM sources WHERE id=? OR id IN (SELECT source FROM members WHERE archive=?) "
+                "OR (path GLOB ? AND ?='archive')",
+                (source, found[0]["sha"], _glob(path) + "!*", found[0]["status"]),
+            ).fetchall()
+            for r in gone:
+                c.execute(
+                    "UPDATE sources SET status='deleted', reason=?, size=0 WHERE id=?",
+                    (f"Deleted by {by} on {now()[:10]}", r["id"]),
+                )
+            for sha in {r["sha"] for r in gone if r["sha"]}:
+                kept = c.execute(
+                    "SELECT id FROM sources WHERE sha=? AND status!='deleted' ORDER BY id LIMIT 1", (sha,)
+                ).fetchone()
+                if kept:  # an identical file is still here and now stands for itself
+                    if not c.execute(
+                        "SELECT 1 FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced','deleted')", (sha,)
+                    ).fetchone():
+                        c.execute(
+                            "UPDATE sources SET status='pending', reason=NULL WHERE id=(SELECT id FROM sources "
+                            "WHERE sha=? AND status='duplicate' ORDER BY id LIMIT 1)",
+                            (sha,),
+                        )
+                    continue
+                self.blob(sha).unlink(missing_ok=True)
+                for g in c.execute("SELECT id FROM grids WHERE sha=?", (sha,)).fetchall():
+                    (self.root / "grids" / f"{g['id']}.parquet").unlink(missing_ok=True)
+                    c.execute("DELETE FROM profiles WHERE part GLOB ?", (_glob(g["id"]) + "*",))
+                c.execute("DELETE FROM grids WHERE sha=?", (sha,))
+                c.execute("DELETE FROM members WHERE archive=?", (sha,))
+            c.execute("INSERT OR REPLACE INTO settings VALUES('purge','1')")
+        return len(gone)
+
+    def tidy(self) -> None:
+        """After a build: drop old databases beyond the number to keep, and all of them if a file was deleted."""
+        purge = bool(self.rows("SELECT 1 FROM settings WHERE name='purge'"))
+        keep = 1 if purge else self.setting("keep_builds")
+        with self.db() as c:
+            for r in c.execute("SELECT id, file FROM builds ORDER BY id DESC LIMIT -1 OFFSET ?", (keep,)).fetchall():
+                try:
+                    (self.root / "builds" / r["file"]).unlink(missing_ok=True)
+                except OSError:  # still open on Windows; tried again after the next build
+                    purge = False
+                    continue
+                c.execute("DELETE FROM builds WHERE id=?", (r["id"],))
+                c.execute("DELETE FROM changes WHERE build=?", (r["file"],))
+            if purge:
+                shutil.rmtree(self.root / "exports", ignore_errors=True)
+                (self.root / "exports").mkdir(exist_ok=True)
+                c.execute("DELETE FROM changes")  # the examples in it may quote the deleted file
+                c.execute("DELETE FROM settings WHERE name='purge'")
+
+    def assign(self, review: str, who: str, note: str, by: str) -> None:
+        with self.db() as c:
+            if who:
+                c.execute("INSERT OR REPLACE INTO assignments VALUES(?,?,?,?,?)", (review, who, note, by, now()))
+            else:
+                c.execute("DELETE FROM assignments WHERE review=?", (review,))
 
     # ---- decisions ---------------------------------------------------------
     def decide(

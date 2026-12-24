@@ -1,4 +1,4 @@
-"""peter add|place|sync|build|serve|export|postgres"""
+"""peter add|place|sync|build|serve|share|organisation|export|postgres"""
 
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ def main() -> None:
     sub.add_parser("add", help="add files or folders").add_argument("paths", nargs="+")
     sub.add_parser("build", help="read new files and rebuild the database")
     sub.add_parser("serve", help="open the app").add_argument("--port", type=int, default=8765)
+    sh = sub.add_parser("share", help="run one engine for many people, with accounts")
+    sh.add_argument("home", help="folder that holds the accounts and every workspace")
+    sh.add_argument("--host", default="127.0.0.1", help="put a web server with HTTPS in front before opening this up")
+    sh.add_argument("--port", type=int, default=8765)
+    og = sub.add_parser("organisation", help="add an organisation to a shared engine and print its owner's invitation")
+    og.add_argument("home")
+    og.add_argument("name")
+    og.add_argument("owner", help="email address of its first owner")
     sub.add_parser("export").add_argument("format", choices=export.FORMATS)
     pl = sub.add_parser("place", help="remember a folder, database, bucket, drive or mailbox to read again and again")
     pl.add_argument("name")
@@ -37,6 +45,20 @@ def main() -> None:
 
         print(f"Open http://localhost:{a.port}")
         uvicorn.run(create(a.workspace, UI), host="127.0.0.1", port=a.port, log_level="warning")
+        return
+    if a.cmd == "share":
+        import uvicorn
+
+        from .shared import create as create_shared
+
+        print(f"Open http://{a.host}:{a.port}")
+        uvicorn.run(create_shared(a.home, UI), host=a.host, port=a.port, log_level="warning")
+        return
+    if a.cmd == "organisation":
+        from .accounts import Accounts
+
+        token = Accounts(a.home).create_org(a.name, a.owner)
+        print(f"Send this to {a.owner}, valid for 7 days. Put the server's address in front:\n/#join={token}")
         return
     ws = Workspace(a.workspace)
     if a.cmd == "add":

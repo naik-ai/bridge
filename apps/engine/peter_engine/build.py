@@ -106,7 +106,7 @@ def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: Non
     pages = ws.rows(
         "SELECT s.id, s.sha, s.status, coalesce(p.url, s.path) AS label, r.recipe FROM sources s "
         "LEFT JOIN pages p ON p.source=s.id LEFT JOIN reads r ON r.source=s.id "
-        "WHERE s.ext IN ('html','htm') AND s.status NOT IN ('duplicate','replaced')"
+        "WHERE s.ext IN ('html','htm') AND s.status NOT IN ('duplicate','replaced','deleted')"
     )
     label = {p["id"]: p["label"] for p in pages}
     with ws.db() as c:
@@ -195,7 +195,7 @@ class Builder:
         )
 
     def run(self) -> dict:
-        name = f"build_{len(self.ws.rows('SELECT id FROM builds')) + 1:05d}.duckdb"
+        name = f"build_{self.ws.rows('SELECT coalesce(max(id), 0) + 1 AS n FROM builds')[0]['n']:05d}.duckdb"
         tmp = self.ws.root / "builds" / (name + ".part")
         tmp.unlink(missing_ok=True)
         self.con = duckdb.connect(str(tmp))
@@ -240,6 +240,7 @@ class Builder:
             c.execute(
                 "INSERT INTO builds(created_at,file,summary) VALUES(?,?,?)", (now(), name, json.dumps(self.summary))
             )
+        self.ws.tidy()
         return self.summary
 
     # ---- 1. tables in grids ------------------------------------------------
@@ -1199,7 +1200,7 @@ class Builder:
         return {
             r["sha"]: r["path"]
             for r in self.ws.rows(
-                "SELECT sha, path FROM sources WHERE status NOT IN ('duplicate','replaced') ORDER BY id DESC"
+                "SELECT sha, path FROM sources WHERE status NOT IN ('duplicate','replaced','deleted') ORDER BY id DESC"
             )
         }
 
@@ -1602,7 +1603,7 @@ class Builder:
             ],
         )
         for s in self.ws.rows(
-            "SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive','register','replaced')"
+            "SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive','register','replaced','deleted')"
         ):
             self.review(
                 "file",

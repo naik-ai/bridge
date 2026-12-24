@@ -112,7 +112,7 @@ def tools(ws: Workspace, said: str = "") -> list:
         return _clip(
             ws.rows(
                 "SELECT coalesce(p.url, s.path) AS page, s.status, s.reason, p.fetched_at FROM sources s "
-                "LEFT JOIN pages p ON p.source=s.id WHERE s.ext IN ('html','htm') AND s.status!='replaced' ORDER BY s.id"
+                "LEFT JOIN pages p ON p.source=s.id WHERE s.ext IN ('html','htm') AND s.status NOT IN ('replaced','deleted') ORDER BY s.id"
             )
         )
 
