@@ -31,6 +31,11 @@ LOCAL = re.compile(
     r"health centre|pharmacy|village hall|community centre|scouts?|guides?|allotments?|care home|nursing home|"
     r"mr|mrs|miss|ms|dr|rev|cllr|councillor)\b"
 )
+# Words that tell one organisation from another beside it, however alike the rest of the two names is.
+APART = set(
+    "north south east west northern southern eastern western central upper lower greater great little new old first "
+    "second third junior infant infants primary secondary high boys girls men women red green blue white black".split()
+)
 CODES = re.compile(r"^(supplier|vendor|creditor|payee|merchant)_(id|number|no|code|ref|reference)$")
 RATES = {  # share of pairs that were one company, measured on names with known numbers in public contract notices
     "legal_form": "94%",
@@ -383,6 +388,8 @@ def _candidates(b: Builder, norms: dict, label: dict, find, distinct, join) -> N
             continue
         seen.add(pair)
         why = {SAME_CORE: "legal_form", EXTENDS: "longer_name"}.get(score, "spelling")
+        if why == "spelling" and ({*na.split()} ^ {*nb.split()}) & APART:
+            why = "one_word"
         if find(ka) == find(kb):
             outcome = "same"
         elif pair in decided:

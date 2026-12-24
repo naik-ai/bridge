@@ -13,7 +13,7 @@ from typing import Any
 import anthropic
 from anthropic import beta_tool
 
-from . import query, web
+from . import compatible, query, web
 from .store import Workspace
 
 MODEL = "claude-opus-5-6"
@@ -221,6 +221,8 @@ def tools(ws: Workspace, said: str = "") -> list:
 
 
 def available() -> tuple[bool, str]:
+    if compatible.settings():
+        return True, ""
     try:
         c = anthropic.Anthropic()
     except anthropic.AnthropicError as e:
@@ -229,14 +231,27 @@ def available() -> tuple[bool, str]:
     return ok, "" if ok else "No Claude credentials found on this machine"
 
 
+def about() -> dict:
+    """Which assistant answers, and whether what it reads leaves this computer."""
+    ok, why = available()
+    s = compatible.settings()
+    name, local = (s[1], compatible.on_this_computer(s[0])) if s else ("Claude", False)
+    return {"available": ok, "reason": why, "name": name, "local": local}
+
+
 def chat(ws: Workspace, history: list[dict]) -> Iterator[dict]:
     """Yield UI events. `history` is plain user/assistant text; tool traffic lives only within a turn."""
+    kit = tools(ws, "\n".join(m["content"] for m in history if m["role"] == "user"))
+    if compatible.settings():
+        yield from compatible.chat(SYSTEM, kit, [{"role": m["role"], "content": m["content"]} for m in history])
+        yield {"type": "done"}
+        return
     try:
         runner = anthropic.Anthropic().beta.messages.tool_runner(
             model=MODEL,
             max_tokens=16000,
             system=SYSTEM,
-            tools=tools(ws, "\n".join(m["content"] for m in history if m["role"] == "user")),
+            tools=kit,
             max_iterations=40,
             output_config={"effort": "medium"},
             cache_control={"type": "ephemeral"},

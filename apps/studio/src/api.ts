@@ -30,7 +30,7 @@ export type State = {
     files: Record<string, number>; layouts: number; reviews: number; cell_issues: number;
     rows: { records?: number; loaded?: number; held?: number };
   };
-  agent: { available: boolean; reason: string };
+  agent: { available: boolean; reason: string; name: string; local: boolean };
 };
 export type Row = Record<string, string | number | boolean | null>;
 export type Page = { total: number; offset: number; rows: Row[] };

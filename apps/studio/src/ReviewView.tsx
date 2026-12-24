@@ -71,7 +71,7 @@ function Evidence({ value }: { value: unknown }) {
 }
 
 type Pair = { key: string; name_a: string; name_b: string; reason: string; records: number; outcome: string; decided: boolean | null };
-const REASONS: Record<string, string> = { legal_form: 'Only Ltd, plc or similar differs', longer_name: 'One name extends the other', spelling: 'Almost the same spelling' };
+const REASONS: Record<string, string> = { legal_form: 'Only Ltd, plc or similar differs', longer_name: 'One name extends the other', spelling: 'Almost the same spelling', one_word: 'A word like north or new differs' };
 
 function Matches({ act }: { act: (work: Promise<unknown>) => Promise<void> }) {
   const qc = useQueryClient();

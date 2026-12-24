@@ -704,6 +704,54 @@ def test_web_article_embedded_data_and_empty_shell(tmp_path):
     assert build.update(ws)["rows"]["loaded"] == 6
 
 
+def test_other_assistants_use_the_same_tools(corpus, monkeypatch):
+    """A stand-in for a local model: it makes a mistake, corrects it, looks something up and proposes a change."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from peter_engine import agent
+
+    ws, _ = corpus
+    call = lambda i, name, args: {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": args}}
+    say = lambda text, *calls: {
+        "choices": [{"message": {"content": text, "tool_calls": [*calls]}, "finish_reason": "stop"}]
+    }
+    replies = [
+        say("", call(1, "look", "{}"), call(2, "run_sql", '{"sql": "SELECT count(*) AS n FROM _meta.files"}')),
+        say("", call(3, "run_sql", "{not json"), call(4, "propose_decision", json.dumps(
+            {"kind": "org_policy", "key": "legal_form", "value_json": "true", "reason": "Same address"}))),
+        say("I have proposed one change."),
+    ]  # fmt: skip
+    seen = []
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+            body = json.dumps(replies[len(seen) - 1]).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    s = HTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    monkeypatch.setenv("PETER_AI_URL", f"http://127.0.0.1:{s.server_port}/v1")
+    monkeypatch.setenv("PETER_AI_MODEL", "small-local")
+    try:
+        assert agent.about() == {"available": True, "reason": "", "name": "small-local", "local": True}
+        events = list(agent.chat(ws, [{"role": "user", "content": "Tidy the names"}]))
+    finally:
+        s.shutdown()
+    assert [e["type"] for e in events] == ["tool"] * 4 + ["text", "done"]
+    results = [m["content"] for m in seen[-1]["messages"] if m["role"] == "tool"]
+    assert "no tool called look" in results[0] and '"n"' in results[1] and "Did not work" in results[2]
+    (p,) = ws.rows("SELECT * FROM decisions WHERE note='Same address'")
+    assert p["status"] == "proposed" and p["author"] == "agent"
+
+
 def test_agent_web_tools(tmp_path, site):
     from peter_engine import agent
 

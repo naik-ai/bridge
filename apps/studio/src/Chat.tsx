@@ -59,10 +59,11 @@ export function Chat({ agent, ask, onClose }: { agent?: State['agent']; ask?: { 
       <div className="msgs" aria-live="polite">
         {agent && !agent.available ? (
           <div><p><b>The assistant needs a Claude sign-in.</b></p>
-            <p className="muted">Set ANTHROPIC_API_KEY, or run <code>ant auth login</code>, on the computer running the engine and restart it. Everything else works without it.</p></div>
+            <p className="muted">Set ANTHROPIC_API_KEY, or run <code>ant auth login</code>, on the computer running the engine and restart it.</p>
+            <p className="muted">To use a model on your own computer instead, set PETER_AI_URL and PETER_AI_MODEL. Everything else works without an assistant.</p></div>
         ) : msgs.length === 0 && (
           <div><p>Ask about your data, or say what you want the final tables to look like.</p>
-            <p className="muted">Column names, samples and query results it reads are sent to Claude. Changes are only ever proposed for you to approve.</p>
+            <p className="muted">{agent?.local ? `${agent.name} runs on this computer, so nothing it reads leaves it.` : `Column names, samples and query results it reads are sent to ${agent?.name ?? 'Claude'}.`} Changes are only ever proposed for you to approve.</p>
             {IDEAS.map((i) => <button key={i} className="idea" onClick={() => void send(i)}>{i}</button>)}</div>)}
         {msgs.map((m, i) => (
           <div key={i} className={`msg ${m.role}`}>

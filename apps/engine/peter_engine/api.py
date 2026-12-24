@@ -152,7 +152,6 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
             "AND max(created_at, coalesce(closed_at,'')) > ? LIMIT 1",
             b["created_at"],
         )
-        have, why = agent.available()
         return ok(
             {
                 "workspace": str(ws.root),
@@ -161,7 +160,7 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
                 "pending": pending,
                 "built_at": b and b["created_at"],
                 "stale": bool(stale) or pending > 0,
-                "agent": {"available": have, "reason": why},
+                "agent": agent.about(),
             }
         )
 
