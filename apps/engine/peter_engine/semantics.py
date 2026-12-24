@@ -368,16 +368,27 @@ def dated(key: str) -> bool:
     return bool(PERIOD.fullmatch(key) and re.search(r"\d\d", key))
 
 
+# Columns that publishing rules put in front of any table: who published it, and when the copy was taken.
+WRAPPER = frozenset(
+    f"{who}_{what}" for who in ("organisation", "service_type", "publisher") for what in ("uri", "label", "code")
+) | {"extract_date", "extracted_date", "access_date", "effective_date"}
+
+
+COMPANY = re.compile(r"\b(ltd|limited|plc|llp|inc|gmbh|corp|pty)\b\.?", re.I)
+
+
 def telling(key: str) -> bool:
     """Whether a heading says something about what is recorded. x, v3, year and a missing heading are in any table."""
-    return key not in ANYWHERE and not re.fullmatch(r"column_\d+|n_(19|20)\d\d(_\d+)?|[a-z]{1,2}_?\d*|[a-z]+_?\d+", key)
+    return key not in ANYWHERE | WRAPPER and not re.fullmatch(
+        r"column_\d+|n_(19|20)\d\d(_\d+)?|[a-z]{1,2}_?\d*|[a-z]+_?\d+", key
+    )
 
 
 def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:
     """Weighted Jaccard over column keys; a shared name holding different types is not a match, and one that any
     table could have counts for little."""
     shared = [k for k in a if k in b and compatible(_family(a[k]), b[k])]
-    w = lambda k: 1.5 if k in CONCEPTS else 0 if dated(k) else 1.0 if telling(k) else 0.3
+    w = lambda k: 1.5 if k in CONCEPTS else 0 if dated(k) or k in WRAPPER else 1.0 if telling(k) else 0.3
     union = sum(w(k) for k in {*a, *b})
     return (sum(map(w, shared)) / union if union else 0.0), shared
 

@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import duckdb
+from rapidfuzz import fuzz
 
 from peter_engine import build, query
 from peter_engine.semantics import ORG_NORM, org_core
@@ -61,14 +62,26 @@ def score(name: str, rows: list[tuple[str, str]], reg: duckdb.DuckDBPyConnection
         build.update(ws)
         with query.connect(ws) as con:
             merged = con.execute(
-                "SELECT n.name, n.org_id, o.company_number FROM organisation_names n JOIN organisations o USING (org_id)"
+                "SELECT n.name, n.org_id, o.company_number, o.likely_company_number FROM organisation_names n "
+                "JOIN organisations o USING (org_id)"
             ).fetchall()
+            asked = [r for r in query.reviews(ws) if r["need"] in ("now", "later")]
     groups, linked = defaultdict(list), []
-    for n, org, number in merged:
+    outcome: dict[str, Counter] = defaultdict(Counter)
+    called: dict[str, list] = defaultdict(list)
+    for number, norm, former in reg.execute(
+        "SELECT number, norm, former FROM names WHERE number IN (SELECT unnest(?))", [list(set(own.values()))]
+    ).fetchall():
+        called[number].append((norm, former))
+    for n, org, number, likely in merged:
         n = " ".join(n.split())
         groups[org].append(n)
         if number:
             linked.append(number in given[n])
+        found = "confirmed" if number else "probable" if likely else "unmatched"
+        outcome[written(n, called[own[n]], reg)][
+            found if found == "unmatched" else f"{found} {'same' if (number or likely) in given[n] else 'other'}"
+        ] += 1
     pairs = [p for g in groups.values() for p in itertools.combinations(sorted(set(g)), 2)]
     differ = [p for p in pairs if own[p[0]] != own[p[1]]]
     real = [p for p in differ if not slip(p, own, reg)]
@@ -83,8 +96,32 @@ def score(name: str, rows: list[tuple[str, str]], reg: duckdb.DuckDBPyConnection
     print(
         f"  right: {1 - len(real) / len(pairs):.2%}. Merged of all that share a number: {(len(pairs) - len(real)) / want:.1%}"
     )
+    print(f"  questions for a person: {len(asked)}, about {sum(r['affected'] or 0 for r in asked):,} names")
+    print(f"  {'how the buyer wrote the name':34}" + "".join(f"{c:>17}" for c in OUTCOMES))
+    for how, n in sorted(outcome.items(), key=lambda x: -x[1].total()):
+        print(f"  {how:34}" + "".join(f"{n[c]:17,}" for c in OUTCOMES))
     for a, b in real:
         print(f"    {a} ({own[a]}) | {b} ({own[b]})")
+
+
+OUTCOMES = ("confirmed same", "confirmed other", "probable same", "probable other", "unmatched")
+
+
+def written(name: str, names: list[tuple[str, bool]], reg: duckdb.DuckDBPyConnection) -> str:
+    """How a buyer's spelling differs from the names in the register of the company whose number they gave."""
+    norm = reg.execute(f"SELECT {ORG_NORM.format(x='?')}", [name] * ORG_NORM.count("{x}")).fetchone()[0]
+    if (norm, False) in names:
+        return "as registered"
+    if (norm, True) in names:
+        return "a previous name"
+    core = org_core(norm)
+    if core and core in {org_core(n) for n, _ in names}:
+        return "legal form differs or missing"
+    if max((fuzz.ratio(core, org_core(n)) for n, _ in names), default=0) >= 85:
+        return "misspelt or cut short"
+    if any(core and (org_core(n).startswith(core + " ") or core.startswith(org_core(n) + " ")) for n, _ in names):
+        return "words left out or added"
+    return "another name, or a wrong number"
 
 
 def slip(pair: tuple[str, str], own: dict[str, str], reg: duckdb.DuckDBPyConnection) -> bool:

@@ -1032,11 +1032,12 @@ def test_register_names_settle_who_is_who(tmp_path, monkeypatch):
         ("BIRCH PLC", "01000003", ""),
         ("BIRCH LIMITED", "01000004", ""),
         ("CEDAR CARE LIMITED", "01000005", ""),
-        ("DATE HOLDINGS LIMITED", "01000006", ""),
+        ("DATE HOLDINGS LIMITED", "01000006", "ELDER WORKS LIMITED"),
+        ("ELDER WORKS LIMITED", "01000007", ""),
     ]
     files = {"register.csv": head + "".join(f'"{n}","{k}","Active","LS1 1AA","","{p}"\n' for n, k, p in reg)}
     paid = ["Acorn Builders Ltd", "ACORN BUILDERS LIMITED", "Acorn Builders (Leeds) Ltd", "Old Acorn Ltd", "Birch",
-            "Birch Ltd", "Birch plc", "Cedar Care", "Redacted", "REDACTED PERSONAL DATA"]  # fmt: skip
+            "Birch Ltd", "Birch plc", "Cedar Care", "Elder Works Ltd", "Redacted", "REDACTED PERSONAL DATA"]  # fmt: skip
     files["pay.csv"] = "Supplier,Department,Payment Date,Amount\n" + "".join(
         f"{n},Roads,{i + 12}/01/2025,{i}00\n" for i, n in enumerate(paid, 1)
     )
@@ -1056,6 +1057,7 @@ def test_register_names_settle_who_is_who(tmp_path, monkeypatch):
     assert got["Old Acorn Ltd"] == (None, "01000001")  # former name: a lead, not a link
     assert got["Birch"] == (None, None) and got["Birch Ltd"][0] == "01000004" and got["Birch plc"][0] == "01000003"
     assert got["Cedar Care"] == (None, "01000005")
+    assert got["Elder Works Ltd"] == (None, "01000007")  # Date Holdings had this name before
     assert "Redacted" not in got and "REDACTED PERSONAL DATA" not in got
     assert con.execute("SELECT count(*) FROM registered_companies").fetchone()[0] >= 4
 
@@ -1481,6 +1483,7 @@ def test_a_column_for_every_month_can_be_stood_up(tmp_path):
     o = ask["options"][0]
     decision = ws.decide(o["kind"], o["key"], o["value"])
     build.update(ws)
+    assert not [r for r in query.reviews(ws) if r["kind"] == "by_period"]
     con = query.connect(ws)
     got = con.execute("SELECT shop, period, value FROM sales_by_period ORDER BY _row, period").fetchall()
     want = {
@@ -1645,3 +1648,91 @@ def test_unreadable_cells_are_listed_for_every_file(tmp_path):
     )
     _, con = quick(tmp_path, {"a.csv": of(""), "b.csv": of("see note"), "c.csv": of("")})
     assert con.execute("SELECT raw FROM _meta.cell_issues").fetchall() == [("see note",)]
+
+
+@pytest.mark.parametrize(
+    "answer, columns", [("testing_score", {"testing_score"}), ("separate", {"testing_score", "testing_scores"})]
+)
+def test_an_answer_about_two_columns_holds_for_later_layouts(tmp_path, answer, columns):
+    def of(who: str, grade: str, *more: str) -> str:
+        head = ",".join(["School", "Head teacher", "Pupils on roll", grade, *more])
+        return (
+            head
+            + "\n"
+            + "".join(f"S{i},{who}{i},{i * 30},{i * 7 % 50}" + f",x{i}" * len(more) + "\n" for i in range(1, 20))
+        )
+
+    ws, con = quick(tmp_path, {"2021/marks.csv": of("T", "Testing score"), "2022/marks.csv": of("U", "Testing scores")})
+    con.close()
+    (ask,) = [r for r in query.reviews(ws) if r["kind"] == "equivalent"]
+    ws.decide("same_role", ask["key"], answer)
+    (tmp_path / "in/2023").mkdir()
+    (tmp_path / "in/2023/marks.csv").write_text(of("V", "Testing scores", "Remark"))
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    assert not [r for r in query.reviews(ws) if r["kind"] == "equivalent"]
+    got = query.connect(ws).execute("SELECT DISTINCT target_column FROM _meta.mappings").fetchall()
+    assert {c for (c,) in got if c.startswith("testing")} == columns
+
+
+def test_a_confirmed_change_of_layout_is_not_asked_about_again(tmp_path):
+    def of(n: int, *cols: str) -> str:
+        return ",".join(cols) + "\n" + "".join(",".join(f"{c[:2]}{n}{i}" for c in cols) + "\n" for i in range(1, 15))
+
+    old = ["Ratepayer", "Property Reference", "Relief Type", "Reason Written Off"]
+    ws, con = quick(tmp_path, {"credits/written 2021.csv": of(1, *old, "Officer"),
+                               "credits/written 2022.csv": of(2, *old[:3], "Cause", "Clerk")})  # fmt: skip
+    con.close()
+    (ask,) = [r for r in query.reviews(ws) if r["kind"] == "group"]
+    ws.decide("merge_families", ask["key"], True)
+    (tmp_path / "in/credits/written 2023.csv").write_text(of(3, *old[:3], "Decided By", "Approver"))
+    (tmp_path / "in/elsewhere").mkdir()
+    (tmp_path / "in/elsewhere/refunds.csv").write_text(of(4, *old[:3], "Counter", "Till"))
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    seen = query.reviews(ws)
+    assert [r["evidence"]["b"][:3] for r in seen if r["kind"] == "group"] == [old[:3]]  # the other folder's list
+    (told,) = [r for r in seen if r["kind"] == "same_layout"]
+    con = query.connect(ws)
+    count = "SELECT count(DISTINCT file) FROM _meta.parts WHERE file LIKE '%written%' GROUP BY dataset"
+    assert con.execute(count).fetchall() == [(3,)]
+    con.close()
+    o = told["options"][0]
+    ws.decide(o["kind"], o["key"], o["value"])
+    build.update(ws)
+    assert sorted(query.connect(ws).execute(count).fetchall()) == [(1,), (2,)]
+
+
+def test_a_column_for_every_supplier_can_be_stood_up(tmp_path):
+    def of(first: str, *names: str) -> str:
+        rows = [
+            [f"School {i}", *("" if (i + k) % 3 else f"{i * 10 + k}.5" for k in range(len(names)))] for i in range(1, 9)
+        ]
+        return "\n".join(",".join([*r, "9"]) for r in [[first, *names]] + rows).replace("9\n", "Total\n", 1)
+
+    one = ["Acorn Ltd", "Birch Limited", "Cedar PLC", "Dawn's Books", "Elm Ltd", "Fern"]
+    two = ["Acorn Ltd", "Gorse Ltd", "Holly Limited", "Ivy", "Juniper Ltd", "Kale", "Larch LLP"]
+    ws, con = quick(tmp_path, {"spend/agency spend 2021.csv": of("School", *one),
+                               "spend/agency spend 2022.csv": of("", *two)})  # fmt: skip
+    con.close()
+    (ask,) = [r for r in query.reviews(ws) if r["kind"] == "by_period"]
+    ws.decide("by_period", ask["key"], True)
+    build.update(ws)
+    assert not [r for r in query.reviews(ws) if r["kind"] == "by_period"]
+    con = query.connect(ws)
+    (name,) = [t["name"] for t in query.tables(con) if t["name"].endswith("_by_organisation")]
+    got = con.execute(f"SELECT school, organisation, value, source_list FROM {name}").fetchall()
+    want = {
+        (f"School {i}", n, i * 10 + k + 0.5, f"agency spend {year}")
+        for year, names in ((2021, one), (2022, two))
+        for i in range(1, 9)
+        for k, n in enumerate(names)
+        if (i + k) % 3 == 0
+    }
+    assert {(a, b, float(c), d) for a, b, c, d in got} == want and len(got) == len(want)
+    row = con.execute(f"SELECT _id FROM {name} WHERE organisation = 'Larch LLP' AND school = 'School 3'").fetchone()[0]
+    traced = query.trace(ws, con, name, row)
+    assert traced["file"].endswith("2022.csv")
+    assert [(v["source_column"], v["source_value"]) for v in traced["values"] if v["column"] == "value"] == [
+        ("Larch LLP", "36.5")
+    ]

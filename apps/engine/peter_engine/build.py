@@ -27,6 +27,7 @@ MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
 
 RESERVED = ("organisations", "organisation_names", "registered_companies", "possible_payment_contracts")
+TOTAL = re.compile(r"\b(sub ?)?totals?\b", re.I)
 NESTED = ("json", "xml", "avro", "sql")  # each list or table inside the file has its own meaning
 PRINTED = ("pdf", "image")
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
@@ -695,6 +696,8 @@ class Builder:
                 leader[f] = forced
             elif g and s >= self._enough(a, fams[g][0], shared) and len(shared) >= min(3, len(a.keys)) and tell >= need:
                 leader[f] = g
+            elif g and tell >= need and self._taught(f, g, s, groups[g], fams):
+                leader[f] = g
             elif same:
                 leader[f] = same[0]
                 by_kind[same[0]].append((f, same[1]))
@@ -928,6 +931,32 @@ class Builder:
                     return g
         return None
 
+    def _taught(self, f: str, g: str, s: float, group: list[str], fams: dict[str, list[Part]]) -> bool:
+        """A person has said that a list goes on although its columns changed. A later change to that list, in the same
+        folder and no greater than the one they approved, is not asked again. It is listed and can be undone."""
+        place = lambda x: _folder_path(fams[x][0])
+        kinds = lambda x: fams[x][0].kind_map
+        for pair, yes in self.dec["merge_families"].items():
+            x, _, y = pair.partition("|")
+            if not yes or x not in fams or y not in fams or not {x, y} & set(group):
+                continue
+            if place(x) == place(y) == place(f) and s >= semantics.similarity(kinds(x), kinds(y))[0]:
+                a, b = (fams[k][0] for k in (f, g))
+                key = "|".join(sorted((f, g)))
+                self.review(
+                    "same_layout",
+                    key,
+                    f"Another layout of {_called(b) or 'a list'} was joined to it",
+                    f"You combined two layouts of this list before. {a.grid['where']} is in the same folder and at least "
+                    "as similar as those were.",
+                    "Nothing, unless it is a different list.",
+                    sum(m.counts.get("record", 0) for m in fams[f]),
+                    {"a": a.region.names, "b": b.region.names},
+                    [dict(label="Keep separate", kind="merge_families", key=key, value=False)],
+                )
+                return True
+        return False
+
     def _enough(self, a: Part, b: Part, shared: list[str]) -> float:
         """Lists from two places under two names must agree nearly in full: a table of regions and one of towns share
         every measure and are still two tables."""
@@ -1063,16 +1092,19 @@ class Builder:
                                     continue
                                 seen.add((x, y))
                                 i, j = a.keys.index(x), b.keys.index(y)
+                                said = self.dec["same_role"].get(f"{ds}|{x}|{y}")
+                                if said == "separate":
+                                    continue
                                 # a typing slip: a long word is one letter out, or the values agree as well
                                 texts = {a.kinds[i].kind, b.kinds[j].kind} <= {"text", "empty"}
-                                if (texts and semantics.slip(x, y)) or self._alike(a, i, b, j):
-                                    use = max((x, y), key=lambda k: sum(k in p.keys for p in parts))
+                                if said or (texts and semantics.slip(x, y)) or self._alike(a, i, b, j):
+                                    use = said or max((x, y), key=lambda k: sum(k in p.keys for p in parts))
                                     for m in parts:
                                         for k in {x, y} - {use}:
                                             if k in m.keys and use not in m.keys:
                                                 at = m.keys.index(k)
                                                 m.keys, m.how = [*m.keys], [*m.how]
-                                                m.keys[at], m.how[at] = use, "spelling"
+                                                m.keys[at], m.how[at] = use, "decision" if said else "spelling"
                                     break
                                 self._ask_same(ds, x, y, fams, fa, fb, "Their names differ by one letter.")
             self._one_date(ds, parts, fams)
@@ -1150,17 +1182,16 @@ class Builder:
 
     def _ask_same(self, ds: str, a: str, b: str, fams: dict, fa: str, fb: str, why: str) -> None:
         x, y = sorted((a, b))
-        opts = []
-        for f, old, new in ((fa, a, b), (fb, b, a)):
-            p = fams[f]
-            ph = semantics.phrase(p.region.names[p.keys.index(old)])
-            opts.append(dict(label=f"Treat {old} as {new}", kind="map_column", key=f"{f}|{ph}", value=new))
+        key = f"{ds}|{x}|{y}"
+        often = sorted((x, y), key=lambda k: -sum(k in p.keys for p in self.datasets[ds]))
+        opts = [dict(label=f"Use one column, {k}", kind="same_role", key=key, value=k) for k in often]
+        opts.append(dict(label="Keep separate", kind="same_role", key=key, value="separate"))
         self.review(
             "equivalent",
-            f"{ds}|{x}|{y}",
+            key,
             f"Same meaning? {x} and {y}",
             f"{why} That suggests they match but does not prove it.",
-            "Confirm if the publishers mean the same.",
+            "One answer covers these files and later ones.",
             sum(m.counts.get("record", 0) for m in self.datasets[ds] if m.family in (fa, fb)),
             None,
             opts,
@@ -1768,59 +1799,90 @@ class Builder:
         self._by_period()
 
     def _by_period(self) -> None:
-        """A column for every month or year is one column of periods and one of values. The rows are laid out that way in
-        a table of their own when a person asks for it; the table as it was published stays."""
-        wide: list[tuple[str, str]] = []
-        for ds in self.datasets:
+        """A column for every month, or for every supplier, is one column of names and one of values. The rows are laid out
+        that way in a table of their own when a person asks for it; the table as it was published stays."""
+        found: list[tuple[str, list[str], str]] = []  # new table, the tables it is made of, the name of its new column
+        across: dict[str, dict[str, str]] = {}  # table -> {column: what it stands for}
+        series: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for ds, parts in self.datasets.items():
             cols = self.columns[ds]
             at = [c for c, t in cols.items() if semantics.PERIOD.fullmatch(c) and t in quality.NUMERIC]
-            if len(at) < 3:
-                continue
-            biggest = ", ".join(f"max({q(c)})" for c in at)
-            if self.con.execute(f"SELECT greatest({biggest}) <= 1 FROM {q(ds)}").fetchone()[0] is not False:
-                continue  # yes or no for each month, which describes the row
-            name = f"{ds}_by_period"
-            asked = self.dec["by_period"].get(ds, self.dec["by_period"].get("*"))
-            wide.append((ds, f"{ds}: {', '.join(at[:6])}{' and others' if len(at) > 6 else ''}"))
-            if not asked or name in self.datasets or name in RESERVED or name in self.dec["output"]:
-                continue
-            rest = [c for c in cols if c not in at]
-            taken = {c.lower() for c in rest}
-            period, value = (n if n not in taken else f"{n}_2" for n in ("period", "value"))
-            one = ", ".join(f"{{'p': '{c.lstrip('_')}', 'v': {q(c)}::DOUBLE}}" for c in at)
-            kinds = {cols[c] for c in at}
-            to = kinds.pop() if len(kinds) == 1 else "DOUBLE"
-            if to != "DOUBLE":
-                one = one.replace("::DOUBLE", "")
-            keep = "".join(f", {q(c)}" for c in rest)
-            self.con.execute(
-                f"CREATE TABLE {q(name)} AS SELECT _id || '~' || u.p AS _id, _file, _sheet, _row, _page{keep}, u.p AS {q(period)}, "
-                f"u.v AS {q(value)} FROM (SELECT *, unnest([{one}]) AS u FROM {q(ds)}) WHERE u.v IS NOT NULL"
-            )
-            told = [(name, i, c, ds, c) for i, c in enumerate(rest)]
-            told += [(name, len(rest), period, ds, None), (name, len(rest) + 1, value, ds, None)]
-            self.insert("_meta.outputs", told)
-        if wide:
-            one = len(wide) == 1
+            if len(at) >= 3:
+                biggest = ", ".join(f"max({q(c)})" for c in at)
+                if self.con.execute(f"SELECT greatest({biggest}) <= 1 FROM {q(ds)}").fetchone()[0] is False:
+                    across[ds] = {c: c.lstrip("_") for c in at}  # otherwise yes or no for each month, about the row
+                    found.append((f"{ds}_by_period", [ds], "period"))
+                    continue
+            said = {k: " ".join(n.split()) for p in parts for k, n in zip(p.keys, p.region.names)}
+            at = [c for c, t in cols.items() if t in quality.NUMERIC and c in said and not TOTAL.search(said[c])]
+            if len(at) >= 5 and sum(bool(semantics.COMPANY.search(said[c])) for c in at) >= max(3, len(at) / 4):
+                across[ds] = {c: said[c] for c in at}
+                series[(_folder_path(parts[0]), _called(parts[0]) or ds)].append(ds)
+        found += [(f"{fs[0]}_by_organisation", fs, "organisation") for fs in series.values()]
+        ask = []
+        for name, made_of, heading in found:
+            key = made_of[0]
+            asked = self.dec["by_period"].get(key, self.dec["by_period"].get("*"))
+            if asked is None:
+                ask.append((key, made_of, heading))
+            elif asked and not (name in self.datasets or name in RESERVED or name in self.dec["output"]):
+                self._stand_up(name, made_of, heading, across)
+        if ask:
+            one, what = len(ask) == 1, " or ".join(sorted({h for *_, h in ask}, reverse=True))
+            key, n = ask[0][0] if one else "*", sum(len(m) for _, m, _ in ask)
+            names = lambda ds: [*across[ds].values()]
             self.review(
                 "by_period",
-                wide[0][0] if one else "*",
-                f"{wide[0][0]} has a column for each period"
-                if one
-                else f"{len(wide)} tables have a column for each period",
-                "One row for each month or year is easier to add up and chart.",
+                key,
+                f"{ask[0][0] if n == 1 else f'{n} tables'} ha{'s' if n == 1 else 've'} a column for each {what}",
+                f"One row for each {what} is easier to add up and chart. Tables of one series go together, with the file "
+                "each row is from. Columns of totals are left out.",
                 "The tables stay as they are either way.",
-                len(wide),
-                [w for _, w in wide],
+                n,
+                [f"{ds}: {', '.join(names(ds)[:6])}{' and others' if len(across[ds]) > 6 else ''}"
+                 for _, made_of, _ in ask for ds in made_of],
                 [
-                    dict(
-                        label="Also lay the periods out as rows",
-                        kind="by_period",
-                        key=wide[0][0] if one else "*",
-                        value=True,
-                    )
+                    dict(label=f"Also lay them out with a row for each {what}", kind="by_period", key=key, value=True),
+                    dict(label="Leave them as they are", kind="by_period", key=key, value=False),
                 ],
+            )  # fmt: skip
+
+    def _stand_up(self, name: str, made_of: list[str], heading: str, across: dict[str, dict[str, str]]) -> None:
+        kept: dict[str, dict[str, str]] = {}  # table -> {column in the new table: column in the old one}
+        first = Counter(
+            k for ds in made_of if semantics.telling(k := next(iter(self.columns[ds]))) and k not in across[ds]
+        )
+        label = first.most_common(1)[0][0] if first else None
+        for ds in made_of:
+            cols = self.columns[ds]
+            rest = [c for c in cols if c not in across[ds]]
+            if heading == "organisation" and rest:
+                has = self.con.execute(f"SELECT {', '.join(f'count({q(c)})' for c in rest)} FROM {q(ds)}").fetchone()
+                names = {k: " ".join(n.split()) for p in self.datasets[ds] for k, n in zip(p.keys, p.region.names)}
+                rest = [c for c, n in zip(rest, has) if n and not TOTAL.search(names.get(c, ""))]
+            lead = label if rest and rest[0] == next(iter(cols)) and label not in rest[1:] else None
+            kept[ds] = {(lead or c) if i == 0 else c: c for i, c in enumerate(rest)}
+        out = list(dict.fromkeys(k for ks in kept.values() for k in ks))
+        taken = {k.lower() for k in out}
+        to = {self.columns[ds][c] for ds in made_of for c in across[ds]}
+        places = [int(m[1]) if (m := re.search(r",\s*(\d+)\)", t)) else 0 for t in to]
+        kind = next(iter(to)) if len(to) == 1 else "DOUBLE" if "DOUBLE" in to else f"DECIMAL(38,{max(places)})"
+        new, value, said = (n if n not in taken else f"{n}_2" for n in (heading, "value", "source_list"))
+        parts = []
+        for ds in made_of:
+            one = ", ".join(
+                f"{{'c': '{readers.sql_str(c)}', 'p': '{readers.sql_str(v)}', 'v': {q(c)}::{kind}}}"
+                for c, v in across[ds].items()
             )
+            keep = "".join(f", {q(c)} AS {q(k)}" for k, c in kept[ds].items())
+            tell = f", regexp_extract(_file, '([^/!]*?)(\\.[^./!]*)?$', 1) AS {q(said)}" if len(made_of) > 1 else ""
+            parts.append(
+                f"SELECT _id || '~' || u.c AS _id, _file, _sheet, _row, _page{keep}, u.p AS {q(new)}, "
+                f"u.v AS {q(value)}{tell} FROM (SELECT *, unnest([{one}]) AS u FROM {q(ds)}) WHERE u.v IS NOT NULL"
+            )
+        self.con.execute(f"CREATE TABLE {q(name)} AS " + " UNION ALL BY NAME ".join(parts))
+        out += [new, value] + ([said] if len(made_of) > 1 else [])
+        self.insert("_meta.outputs", [(name, i, k, ds, kept[ds].get(k)) for ds in made_of for i, k in enumerate(out)])
 
     # ---- 10. accounting -----------------------------------------------------
     def finish(self) -> None:

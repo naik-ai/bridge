@@ -116,13 +116,17 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
         raise KeyError(table)
     made = con.execute("SELECT col, source_table, source_column FROM _meta.outputs WHERE name=?", [table]).fetchall()
     if made:  # the user's own output: find the discovered table this row came from
-        row_id = row_id.split("~")[0]  # one of several rows made from it
+        row_id, _, cell = row_id.partition("~")  # one of several rows made from it, each from one cell
         for origin in dict.fromkeys(t for _, t, _ in made):
             if con.execute(f"SELECT 1 FROM {q(origin)} WHERE _id=?", [row_id]).fetchone():
                 got = trace(ws, con, origin, row_id)
                 names = [(col, src) for col, t, src in made if t == origin and src]
                 by = {v["column"]: v for v in got["values"]}
                 got["values"] = [{**by[src], "column": col} for col, src in names if src in by]
+                if cell in by:
+                    got["values"].append(
+                        {**by[cell], "column": next(c for c, t, s in made if c.startswith("value") and not s)}
+                    )
                 return got | {"table": table}
         raise KeyError(row_id)
     row = dicts(con.execute(f"SELECT * EXCLUDE (_fp) FROM {q(table)} WHERE _id=?", [row_id]))

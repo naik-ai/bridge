@@ -323,6 +323,13 @@ def _look_up(b: Builder, norms: list[str], numbers: list[str]) -> Register:
         con.execute("""SELECT norm, min(number) FROM _t_near WHERE NOT former AND norm IN (SELECT norm FROM _t_wanted)
                        GROUP BY 1 HAVING count(DISTINCT number) = 1""").fetchall()
     )
+    # Buyers go on using the name that a company gave up, after another company has taken it.
+    for nrm, num in con.execute(
+        "SELECT a.norm, min(a.number) FROM _t_near a JOIN _t_near b ON a.norm = b.norm AND a.number <> b.number "
+        "WHERE NOT a.former AND b.former GROUP BY 1 HAVING count(DISTINCT a.number) = 1"
+    ).fetchall():
+        if r.exact.pop(nrm, None):
+            r.likely[nrm] = (num, "registered name, which another company had before")
     for nrm, num, why in con.execute("""
         WITH f AS (SELECT norm, min(number) AS number FROM _t_near WHERE former GROUP BY 1 HAVING count(DISTINCT number)=1),
              c AS (SELECT core, min(number) AS number FROM _t_near GROUP BY 1 HAVING count(DISTINCT number) = 1)
@@ -330,7 +337,7 @@ def _look_up(b: Builder, norms: list[str], numbers: list[str]) -> Register:
                ELSE 'only registered company with this name, before Ltd or similar' END
         FROM _t_wanted w LEFT JOIN f USING(norm) LEFT JOIN c ON c.core = w.core AND w.bare
         WHERE coalesce(f.number, c.number) IS NOT NULL""").fetchall():
-        if nrm not in r.exact:
+        if nrm not in r.exact and nrm not in r.likely:
             r.likely[nrm] = (num, why)
     con.execute("DROP TABLE _t_near; DROP TABLE _t_wanted; DETACH reg")
     return r
