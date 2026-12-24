@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { type Decision, type Option, type Review, get, num, plural, post } from './api';
 
 const GROUPS: [string, string[]][] = [
-  ['Needs a decision', ['date_order', 'overlap', 'group', 'equivalent', 'org_match']],
+  ['Needs a decision', ['date_order', 'overlap', 'group', 'same_kind', 'equivalent', 'org_match']],
   ['Files and layout', ['file', 'sheet_error', 'uncached_formulas', 'encoding', 'pdf_pages', 'no_header', 'mapping_conflict', 'type_conflict', 'beside_table', 'web_page', 'output']],
   ['Data quality', []],
 ];

@@ -52,6 +52,7 @@ copes with files nobody designed. That needs the public-data evaluation below, w
 | Claude writing web extraction recipes | Tools and approval flow tested without Claude. Recipe quality not measured |
 | PDF tables | Ruled tables with real text only. Scans and unruled layouts are reported, not read |
 | Table finding, layout grouping, column naming, types | Working, tested |
+| Payment lists from different publishers | Combined into `supplier_payments` when a layout has a supplier, an amount, a date or period and a spending category. Undo per layout in Review. Net, gross and plain amounts stay in separate columns |
 | Review questions, decisions, undo | Working, tested in a browser |
 | Company matching, table links | Working, tested. People and other entity types not built |
 | Source tracing | Working, tested |
@@ -60,7 +61,7 @@ copes with files nobody designed. That needs the public-data evaluation below, w
 | Data dictionary | Included with CSV and Parquet exports |
 | Pipeline view, data grid, review, SQL | Working, checked in a browser in light, dark and phone width |
 | Assistant | Loop tested against a local stand-in. Never run against Claude |
-| UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Started. 96 files from 8 councils for development, 42 from 4 councils held out and not yet opened. Several councils refuse automated downloads or disallow them in robots.txt, so they are left out. Companies House snapshot downloaded. No accuracy measured yet |
+| UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Started. 96 files from 8 councils for development, 42 from 4 councils held out and not yet opened. Several councils refuse automated downloads or disallow them in robots.txt, so they are left out. Companies House snapshot downloaded. On the development files, row counts and amount totals match an independent reading in 95 of 96 files; the other is a PDF with unruled pages, reported as unread |
 | Final format described by the user | Working, tested. Name the columns wanted; the app finds sources, stacks tables and traces back to cells |
 | Charts from query results, saved queries, command palette | Working, checked in a browser |
 | Resizable panels, inline cell editing | Not built |

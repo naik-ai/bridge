@@ -27,6 +27,8 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
             "paid to",
             "name of supplier",
             "suppliers name",
+            "supplier name redacted",
+            "apar name",  # Agresso finance exports: accounts payable/receivable name
         ],
     ),
     "customer_name": ("text", "org", ["customer", "customer name", "client", "client name", "debtor name"]),
@@ -67,7 +69,7 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
     "payment_date": (
         "date",
         None,
-        ["payment date", "date paid", "paid on", "paid date", "pay date", "date of payment"],
+        ["payment date", "date paid", "paid on", "paid date", "pay date", "date of payment", "actual payment date"],
     ),
     "transaction_date": ("date", None, ["transaction date", "date of transaction", "trans date"]),
     "invoice_date": ("date", None, ["invoice date", "date of invoice"]),
@@ -129,6 +131,8 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
             "dept",
             "service",
             "service area name",
+            "service label",
+            "organisational unit",
         ],
     ),
     "expense_category": (
@@ -164,6 +168,10 @@ CONCEPTS: dict[str, tuple[str | None, str | None, list[str]]] = {
     "description": ("text", None, ["description", "details", "narrative", "detail"]),
 }
 LOOKUP = {n: c for c, (_, _, names) in CONCEPTS.items() for n in names}
+VAT_BASIS = [
+    (re.compile(r"\b(amount|value|total)\b.*\b(net of|excl|excluding|ex|exc|less) vat$"), "net_amount"),
+    (re.compile(r"\b(amount|value|total)\b.*\b(incl|including|inc) vat$"), "gross_amount"),
+]
 REFERENCE = re.compile(r"(^|_)(ref|reference)(_|$)")
 NOISE = {"gbp", "usd", "eur", "£", "$", "€", "the"}
 
@@ -200,17 +208,21 @@ def map_columns(
     keys: list[str] = []
     how: list[str] = []
     conflicts: list[str] = []
+    pays_someone = any(LOOKUP.get(phrase(n)) == "supplier_name" for n in names)
     for n, k in zip(names, kinds):
         p = phrase(n)
         choice = decided.get(f"{family}|{p}") or decided.get(f"*|{p}")
+        known = LOOKUP.get(p) or next((c for rx, c in VAT_BASIS if rx.search(p)), None)
+        if p in ("organisation name", "organization name") and pays_someone:
+            known = "publisher_name"  # the supplier has its own column, so this is who is paying
         if choice:
             key, why = slug(choice), "decision"
-        elif p in LOOKUP and compatible(CONCEPTS[LOOKUP[p]][0], k):
-            key, why = LOOKUP[p], "vocabulary"
+        elif known and compatible(CONCEPTS[known][0], k):
+            key, why = known, "vocabulary"
         else:
             key, why = slug(n), "header"
-            if p in LOOKUP:
-                conflicts.append(f"'{n}' looks like {LOOKUP[p]} but holds {k} values")
+            if known:
+                conflicts.append(f"'{n}' looks like {known} but holds {k} values")
         if key in keys:
             conflicts.append(f"'{n}' and '{names[keys.index(key)]}' both mean {key}")
             key, why = slug(n), "header"
@@ -228,6 +240,35 @@ def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:
     w = lambda k: 1.5 if k in CONCEPTS else 1.0
     union = sum(w(k) for k in {*a, *b})
     return (sum(map(w, shared)) / union if union else 0.0), shared
+
+
+MONEY = ("amount", "net_amount", "gross_amount")
+CLASSIFIED = re.compile(r"(^|_)(department|directorate|expense|service|cost_cent(re|er)|account|subj\w*|purpose)(_|$)")
+OTHER_RECORD = re.compile(
+    r"(^|_)(due|quantity|qty|unit_price|contracts?|tender|quote|budget|forecast|outstanding|status|order_date)(_|$)"
+)
+OTHER_FILE = re.compile(
+    r"\b(invoices?|orders?|contracts?|tenders?|quotes?|refunds?|budgets?|forecasts?|cards?|income)\b"
+)
+
+
+def record_kind(kinds: dict[str, str], places: list[str]) -> str | None:
+    """What one row records, judged from the parts that make it up rather than from how many names agree. All of
+    them are needed, and any sign of another kind of record (a contract, an order, an invoice list) rules it out."""
+    money = any(k in kinds and compatible("number", kinds[k]) for k in MONEY)
+    when = any(_family(t) == "date" or k.endswith("_date") for k, t in kinds.items()) or "period" in kinds
+    if not ("supplier_name" in kinds and money and when and any(map(CLASSIFIED.search, kinds))):
+        return None
+    if any(map(OTHER_RECORD.search, kinds)) or any(OTHER_FILE.search(phrase(p)) for p in places):
+        return None
+    return "supplier_payments"
+
+
+def one_letter_apart(a: str, b: str) -> bool:
+    if a == b or min(len(a), len(b)) < 8 or abs(len(a) - len(b)) > 1 or re.search(r"\d", a + b):
+        return False
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return a[i + 1 :] == b[i + 1 :] or a[i:] == b[i + 1 :] or a[i + 1 :] == b[i:]
 
 
 def _family(kind: str) -> str | None:

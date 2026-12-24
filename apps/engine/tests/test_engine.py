@@ -64,10 +64,11 @@ def test_unconvertible_value_is_reported_not_lost(tmp_path):
 
 def test_supplier_called_total_is_not_a_total(tmp_path):
     _, con = quick(
-        tmp_path, {"a.csv": "Supplier,Date Paid,Amount\nTotal Gas & Power,13/01/2024,5\nB,14/01/2024,6\nTotal,,11\n"}
+        tmp_path,
+        {"a.csv": "Supplier,Date Paid,Amount\nTotal Gas & Power,13/01/2024,5\nB,14/01/2024,6\nTotal,,11\nCount:,,2\n"},
     )
     assert con.execute(f"SELECT count(*) FROM {only(con)}").fetchone() == (2,)
-    assert con.execute("SELECT count(*) FROM _meta.rejected_rows WHERE reason='total'").fetchone() == (1,)
+    assert con.execute("SELECT count(*) FROM _meta.rejected_rows WHERE reason='total'").fetchone() == (2,)
 
 
 def test_ambiguous_dates_wait_for_a_decision_and_roll_back(tmp_path):
@@ -278,7 +279,12 @@ def test_chat_runs_tools_and_reports_refusals(corpus, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    call = {"type": "tool_use", "id": "t1", "name": "run_sql", "input": {"sql": "SELECT count(*) AS n FROM payments"}}
+    call = {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "run_sql",
+        "input": {"sql": "SELECT count(*) AS n FROM supplier_payments"},
+    }
     replies += [("tool_use", [call]), ("end_turn", [{"type": "text", "text": "Done."}]), ("refusal", [])]
     events = list(chat(ws, [{"role": "user", "content": "How many?"}]))
     assert [e["type"] for e in events] == ["tool", "text", "done"]
@@ -612,3 +618,50 @@ def test_agent_web_tools(tmp_path, site):
     assert not ws.active()["extract"]
     ask["value_json"] = json.dumps(recipe | {"rows": "li..["})
     assert "Not accepted" in use["propose_decision"].call(ask)
+
+
+SPEND = {
+    "alder/spend-over-500.csv": "Directorate,Supplier,Payment Date,Net Amount\n"
+    + "".join(f"Roads,Firm {i} Ltd,{i + 12}/01/2025,{i}00.10\n" for i in range(1, 9)),
+    # field names, then readable labels, below a title
+    "birch/transactions.csv": ",Birch Council - Transactions,,,,\n,,,,,\ndescr,apar_name,voucher_no,pay_dt,amt,bal\n"
+    "Service,Supplier,Transaction Number,Payment Date,Invoice Line Value (net of VAT),Level\n"
+    + "".join(f"Parks,Trader {i} Ltd,T{i},{i + 12}/02/2025,{i}0.25,A\n" for i in range(1, 9)),
+    # title line with two filled cells, and accounting zeros
+    "cedar/spend.csv": "Cedar Council,,,,,\nPayments of 250 or more during,May-2025,,,,\nSome notes about it,,,,,\n,,,,,\n"
+    "Supplier Name,Purpose of Expenditure,Gross Amount £,VAT Amount £,Date,Officer\n"
+    + "".join(f"Shop {i} Ltd,Tools,£{i}00.00, £-   ,{i + 12}/05/2025,X{i}\n" for i in range(1, 9)),
+    "elm/contracts.csv": "Supplier,Service,Contract Value,Start Date,Value\n"
+    + "".join(f"Firm {i} Ltd,Roads,{i}000.50,{i + 12}/01/2025,{i}5.10\n" for i in range(1, 9)),
+}
+
+
+def test_payment_lists_with_other_columns_share_one_table(tmp_path):
+    ws, con = quick(tmp_path, dict(SPEND))
+    tables = {t for (t,) in con.execute("SELECT DISTINCT dataset FROM _meta.parts").fetchall()}
+    assert "supplier_payments" in tables and len(tables) == 2  # contracts stay apart, title lines are no table
+    got = con.execute(
+        "SELECT source_folder, count(*), sum(net_amount), sum(gross_amount), sum(vat_amount), count(DISTINCT supplier_name)"
+        " FROM supplier_payments GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    assert [(r[0], r[1], r[5]) for r in got] == [("alder", 8, 8), ("birch", 8, 8), ("cedar", 8, 8)]
+    assert [float(x) if x is not None else None for x in (got[0][2], got[0][3])] == [3600.8, None]
+    assert float(got[1][2]) == 362.0 and (float(got[2][3]), float(got[2][4])) == (3600.0, 0.0)
+    ((opts, why),) = con.execute("SELECT options, why FROM _meta.reviews WHERE kind='same_kind'").fetchall()
+    assert "net_amount in 2 of 3, gross_amount in 1 of 3" in why
+    con.close()
+    pick = next(o for o in json.loads(opts) if o["label"] in ("Keep cedar separate", "Keep birch separate"))
+    ws.decide(pick["kind"], pick["key"], pick["value"])
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT count(DISTINCT source_folder) FROM supplier_payments").fetchone()[0] == 2
+
+
+def test_spelling_and_excel_rounding(tmp_path):
+    head = "Supplier,Department{},Amount,Payment Date,Supplier{} Code\n"
+    body = "".join(f"Firm {i} Ltd,Sub{i},{i}00.1000000000{i},{i + 12}/01/2025,{i}\n" for i in range(1, 9))
+    _, con = quick(tmp_path, {"a/x.csv": head.format("_Sub", "") + body, "b/y.csv": head.format("Sub", "r") + body})
+    cols = con.execute("SELECT col, type FROM _meta.columns WHERE col IN ('amount','department_sub')").fetchall()
+    assert sorted(cols) == [("amount", "DECIMAL(24,4)"), ("department_sub", "VARCHAR")]
+    asked = [t for (t,) in con.execute("SELECT title FROM _meta.reviews WHERE kind='equivalent'").fetchall()]
+    assert "Same meaning? supplier_code and supplierr_code" in asked

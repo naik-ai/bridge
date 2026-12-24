@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -114,6 +115,10 @@ def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: Non
             c.execute("UPDATE sources SET status=?, reason=? WHERE id=?", (status, reason, s["id"]))
         done[status] += 1
     return dict(done)
+
+
+def _folder(p: Part) -> str:
+    return Path(p.source["path"].split("!")[0]).parent.name
 
 
 class Builder:
@@ -411,9 +416,16 @@ class Builder:
         leader: dict[str, str] = {}
         groups: dict[str, list[str]] = {}
         decided = self.dec["merge_families"]
+        means = {}
+        for f in order:
+            places = [Path(p.source["path"].split("!")[-1]).stem + " " + (p.grid["sheet"] or "") for p in fams[f]]
+            means[f] = semantics.record_kind(fams[f][0].kind_map, places)
+        files = {f: {p.source["id"] for p in fams[f]} for f in order}
+        by_kind: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for f in order:
             a = fams[f][0]
             best: tuple[float, str, list[str]] = (0.0, "", [])
+            same = None  # a group whose rows record the same thing under other column names
             forced = None
             for g in groups:
                 b = fams[g][0]
@@ -432,11 +444,16 @@ class Builder:
                 )
                 if s > best[0]:
                     best = (s, g, shared)
+                if means[f] and not same and means[f] == means[g] and not any(files[f] & files[x] for x in groups[g]):
+                    same = (g, s)
             s, g, shared = best
             if forced:
                 leader[f] = forced
             elif s >= MERGE_AT and len(shared) >= min(3, len(a.keys)):
                 leader[f] = g
+            elif same:
+                leader[f] = same[0]
+                by_kind[same[0]].append((f, same[1]))
             else:
                 leader[f] = f
                 if s >= SUGGEST_AT and len(shared) >= 2:
@@ -456,6 +473,8 @@ class Builder:
                         ],
                     )
             groups.setdefault(leader[f], []).append(f)
+        for g, joined in by_kind.items():
+            self._explain_kind(g, joined, groups[g], fams)
         self.datasets: dict[str, list[Part]] = {}
         reserved = {
             r[0]
@@ -463,7 +482,9 @@ class Builder:
                 "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved'"
             ).fetchall()
         }
-        for _lead, fs in groups.items():
+        self.folders: set[str] = set()  # tables that mix publishers, so each row says which folder it came from
+        for lead, fs in groups.items():
+            self._same_spelling([fams[f] for f in fs])
             parts = [p for f in fs for p in fams[f]]
             hints = []
             for p in parts:
@@ -474,6 +495,10 @@ class Builder:
                     options = [full.stem, p.grid["sheet"] or "", full.parent.name]
                     hints.append(next((o for o in options if semantics.dataset_name([o], "")), ""))
             name = semantics.slug(semantics.dataset_name(hints, "dataset"), "dataset")
+            if means[lead]:
+                name = means[lead]
+            elif any(re.fullmatch(r"(sum|count|average) of .+", semantics.phrase(n)) for n in parts[0].region.names):
+                name = f"{name}_summary"  # a pivot table: totals of records that are usually listed elsewhere
             if name in reserved:
                 name = f"{name}_data"
             if name in ("organisations", "organisation_names"):
@@ -484,7 +509,50 @@ class Builder:
             self.datasets[name] = parts
             for p in parts:
                 p.dataset = name
+            if means[lead] and len({_folder(p) for p in parts}) > 1 and "source_folder" not in parts[0].keys:
+                self.folders.add(name)
         self._equivalents()
+
+    def _explain_kind(self, lead: str, joined: list, members: list[str], fams: dict) -> None:
+        """Layouts put together for what a row means, not for matching names: say why, and allow taking one out."""
+        money = {k: sum(k in fams[f][0].keys for f in members) for k in semantics.MONEY}
+        uses = ", ".join(f"{k} in {n} of {len(members)}" for k, n in money.items() if n)
+        records = lambda f: sum(m.counts.get("record", 0) for m in fams[f])
+        folders = [_folder(fams[f][0]) for f, _ in joined]
+        plain = all(folders) and len(set(folders)) == len(folders)
+        label = lambda f: _folder(fams[f][0]) if plain else Path(fams[f][0].grid["where"]).name
+        self.review(
+            "same_kind",
+            lead,
+            "Payment lists with different columns were combined",
+            f"{len(joined)} more layouts joined {fams[lead][0].grid['where']} because each row has a supplier, an "
+            f"amount, a date or period and a spending category. Amounts were not mixed: {uses} layouts.",
+            "Take out any layout that is not a list of payments. Do not add up one amount column alone.",
+            sum(records(f) for f, _ in joined),
+            [f"{fams[f][0].grid['where']} (column names {s:.0%} alike)" for f, s in joined],
+            [
+                dict(
+                    label=f"Keep {label(f)} separate",
+                    kind="merge_families",
+                    key="|".join(sorted((f, lead))),
+                    value=False,
+                )
+                for f, _ in joined
+            ],
+        )
+
+    def _same_spelling(self, families: list[list[Part]]) -> None:
+        """sub_section and subsection are one name. Real spelling differences are only suggested."""
+        first: dict[str, str] = {}
+        for members in families:
+            keys, how = list(members[0].keys), list(members[0].how)
+            for i, k in enumerate(keys):
+                use = first.setdefault(k.replace("_", ""), k)
+                if use != k and use not in keys and how[i] != "decision":
+                    keys[i], how[i] = use, "spelling"
+            for m in members:
+                m.date_source = {keys[m.keys.index(k)]: v for k, v in m.date_source.items() if k in m.keys}
+                m.keys, m.how = keys, how
 
     def _date_order(self, fam: str, members: list[Part]) -> None:
         """01/02/2024 is unknowable alone; other files in the same layout usually settle it."""
@@ -520,6 +588,15 @@ class Builder:
         for ds, parts in self.datasets.items():
             fams = {p.family: p for p in parts}
             seen = set()
+            for fa, a in fams.items():
+                for fb, b in fams.items():
+                    for x in a.keys:
+                        for y in b.keys:
+                            if x < y and (x, y) not in seen and semantics.one_letter_apart(x, y):
+                                if y in a.keys or x in b.keys:
+                                    continue
+                                seen.add((x, y))
+                                self._ask_same(ds, x, y, fams, fa, fb, "Their names differ by one letter.")
             for role in ("date", "number", "reference"):
                 own = {
                     f: [
@@ -536,24 +613,26 @@ class Builder:
                             if (x, y) in seen:
                                 continue
                             seen.add((x, y))
-                            opts = []
-                            for f, old, new in ((fa, a[0], b[0]), (fb, b[0], a[0])):
-                                p = fams[f]
-                                ph = semantics.phrase(p.region.names[p.keys.index(old)])
-                                opts.append(
-                                    dict(label=f"Treat {old} as {new}", kind="map_column", key=f"{f}|{ph}", value=new)
-                                )
-                            self.review(
-                                "equivalent",
-                                f"{ds}|{x}|{y}",
-                                f"Same meaning? {x} and {y}",
-                                f"Each is the only {role} column in its layout of {ds}. That suggests they "
-                                "match but does not prove it.",
-                                "Confirm if the publishers mean the same.",
-                                sum(p.counts.get("record", 0) for p in parts),
-                                None,
-                                opts,
-                            )
+                            why = f"Each is the only {role} column in its layout of {ds}."
+                            self._ask_same(ds, a[0], b[0], fams, fa, fb, why)
+
+    def _ask_same(self, ds: str, a: str, b: str, fams: dict, fa: str, fb: str, why: str) -> None:
+        x, y = sorted((a, b))
+        opts = []
+        for f, old, new in ((fa, a, b), (fb, b, a)):
+            p = fams[f]
+            ph = semantics.phrase(p.region.names[p.keys.index(old)])
+            opts.append(dict(label=f"Treat {old} as {new}", kind="map_column", key=f"{f}|{ph}", value=new))
+        self.review(
+            "equivalent",
+            f"{ds}|{x}|{y}",
+            f"Same meaning? {x} and {y}",
+            f"{why} That suggests they match but does not prove it.",
+            "Confirm if the publishers mean the same.",
+            sum(m.counts.get("record", 0) for m in self.datasets[ds] if m.family in (fa, fb)),
+            None,
+            opts,
+        )
 
     # ---- 4. load -----------------------------------------------------------
     def load(self) -> None:
@@ -584,6 +663,8 @@ class Builder:
                         "Check whether these are really the same column.",
                         evidence=sorted(got),
                     )
+            if ds in self.folders:
+                types = {"source_folder": "VARCHAR"} | types
             self.columns[ds] = types
             cols = ", ".join(f"{q(k)} {t}" for k, t in types.items())
             self.con.execute(
@@ -600,6 +681,8 @@ class Builder:
                         e = cast_sql(f"c{p.region.cols[i]}", p.kinds[i], t)
                         exprs.append(f"{e} AS {q(k)}")
                         vals.append(f"coalesce(c{p.region.cols[i]}, '')")
+                    elif k == "source_folder" and ds in self.folders:
+                        exprs.append(f"'{readers.sql_str(_folder(p))}' AS source_folder")
                     else:
                         exprs.append(f"NULL::{t} AS {q(k)}")
                 file, sheet = readers.sql_str(p.source["path"]), readers.sql_str(p.grid["sheet"] or "")

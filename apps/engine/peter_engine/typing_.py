@@ -47,13 +47,14 @@ def _fmts(f: list[str]) -> str:
 
 
 MACROS = [
-    # £1,234.50  (1,234.50)  1234.50-  1.234,50
+    # £1,234.50  (1,234.50)  1234.50-  1.234,50.  Accounting formats print zero as £-
     r"""CREATE OR REPLACE TEMP MACRO num_core(x) AS
         regexp_replace(regexp_replace(trim(x), '(GBP|USD|EUR|[£$€₹¥\s])', '', 'g'), '^\((.*)\)$|^(.*)-$', '-\1\2')""",
     r"""CREATE OR REPLACE TEMP MACRO num_dot(x) AS CASE
         WHEN regexp_full_match(num_core(x), '[+-]?(\d{1,3}(,\d{3})+|\d+)?(\.\d+)?([eE][+-]?\d+)?')
              AND regexp_matches(num_core(x), '\d')
-        THEN replace(num_core(x), ',', '') END""",
+        THEN replace(num_core(x), ',', '')
+        WHEN regexp_full_match(trim(x), '[£$€₹¥]\s*-') THEN '0' END""",
     r"""CREATE OR REPLACE TEMP MACRO num_comma(x) AS CASE
         WHEN regexp_full_match(num_core(x), '[+-]?(\d{1,3}(\.\d{3})+|\d+)(,\d+)?')
         THEN replace(replace(num_core(x), '.', ''), ',', '.') END""",
@@ -81,6 +82,8 @@ NUMBER_METRICS = {
     "comma": "{k} AND {c} IS NOT NULL",
     "frac": "{k} AND regexp_matches({p}, '[.eE]')",
     "exp": "regexp_matches({p}, '[eE]')",
+    # More than 4 decimals that mean something. Excel stores 929548.94 as 929548.9400000003, which does not count.
+    "fine": r"regexp_matches({p}, '\.\d{{5,}}') AND abs(try_cast({p} AS DOUBLE) - round(try_cast({p} AS DOUBLE), 4)) > 1e-7",
 }
 DATE_METRICS = {
     "dmy": "{k} AND {d} IS NOT NULL",
@@ -157,7 +160,12 @@ def decide(p: dict, header: str) -> Kind:
     if p["dot"] >= THRESHOLD * n and p["dot"] >= p["comma"]:
         if not p["frac"] and not p["money"]:
             return Kind("integer", "dot", clean=p["dot"] == n)
-        return Kind("decimal" if p["scale"] <= 4 and not p["exp"] else "double", "dot", p["scale"], p["dot"] == n)
+        return Kind(
+            "decimal" if (p["scale"] <= 4 or not p["fine"]) and not p["exp"] else "double",
+            "dot",
+            p["scale"],
+            p["dot"] == n,
+        )
     if p["comma"] >= THRESHOLD * n:
         return Kind("decimal", "comma", 2)
     return Kind("text")

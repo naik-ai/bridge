@@ -60,8 +60,8 @@ def check(b: Builder) -> None:
                     ex,
                 )
         b.insert("_meta.columns", out)
-        amount = next((c for c in AMOUNTS if cols.get(c) in NUMERIC), None)
-        date = next((c for c in DATES if cols.get(c) in ("DATE", "TIMESTAMP")), None)
+        amount = [c for c in AMOUNTS if cols.get(c) in NUMERIC]
+        date = [c for c in DATES if cols.get(c) in ("DATE", "TIMESTAMP")]
         org = next((c for c in cols if c.endswith("_org_id")), None)
         if amount and org:
             _outliers(b, ds, amount, org)
@@ -71,16 +71,29 @@ def check(b: Builder) -> None:
             _missing_months(b, ds, date)
 
 
-def _outliers(b: Builder, ds: str, amount: str, org: str) -> None:
+def _first(cols: list[str]) -> str:
+    """Layouts in one table may fill different columns, so each row is checked on the first it has."""
+    from .build import q
+
+    return f"coalesce({', '.join(map(q, cols))})"
+
+
+def _named(cols: list[str]) -> str:
+    from .build import q
+
+    return "CASE " + " ".join(f"WHEN {q(c)} IS NOT NULL THEN '{c}'" for c in cols) + " END"
+
+
+def _outliers(b: Builder, ds: str, amount: list[str], org: str) -> None:
     """Median and MAD on a log scale, per organisation, so one huge payment cannot hide itself."""
     from .build import q
 
     b.con.execute(f"""INSERT INTO _meta.anomalies
-      WITH x AS (SELECT _id, {q(org)} AS o, {q(amount)}::DOUBLE AS a, ln({q(amount)}::DOUBLE) AS l FROM {q(ds)}
-                 WHERE {q(amount)} > 0 AND {q(org)} IS NOT NULL),
+      WITH x AS (SELECT _id, {q(org)} AS o, {_first(amount)}::DOUBLE AS a, ln({_first(amount)}::DOUBLE) AS l,
+                        {_named(amount)} AS col FROM {q(ds)} WHERE {_first(amount)} > 0 AND {q(org)} IS NOT NULL),
            m AS (SELECT o, median(l) AS med, median(a) AS typical, count(*) AS n FROM x GROUP BY o HAVING count(*) >= 8),
            d AS (SELECT o, median(abs(l - med)) AS mad FROM x JOIN m USING(o) GROUP BY o)
-      SELECT 'unusual_amount', '{ds}', _id, '{amount}', a / typical,
+      SELECT 'unusual_amount', '{ds}', _id, col, a / typical,
              printf('%.1f times the usual amount for this organisation (median of %d records)', a / typical, n)
       FROM x JOIN m USING(o) JOIN d USING(o)
       WHERE l - med > greatest(5 * 1.4826 * mad, ln(5))""")
@@ -94,16 +107,16 @@ def _outliers(b: Builder, ds: str, amount: str, org: str) -> None:
     )
 
 
-def _duplicates(b: Builder, ds: str, amount: str, org: str, date: str) -> None:
+def _duplicates(b: Builder, ds: str, amount: list[str], org: str, date: list[str]) -> None:
     from .build import q
 
     refs = [c for c in ("transaction_ref", "invoice_ref") if c in b.columns[ds]]
     extra = "".join(f", {q(c)}" for c in refs)
     b.con.execute(f"""INSERT INTO _meta.anomalies
-      SELECT 'possible_duplicate', '{ds}', _id, '{amount}', n,
+      SELECT 'possible_duplicate', '{ds}', _id, col, n,
              printf('%d records share organisation, date, amount{" and reference" if refs else ""}', n)
-      FROM (SELECT _id, count(*) OVER (PARTITION BY {q(org)}, {q(date)}, {q(amount)}{extra}) AS n FROM {q(ds)}
-            WHERE {q(org)} IS NOT NULL AND {q(date)} IS NOT NULL AND {q(amount)} IS NOT NULL) WHERE n > 1""")
+      FROM (SELECT _id, {_named(amount)} AS col, count(*) OVER (PARTITION BY {q(org)}, {_first(date)}, {_first(amount)}{extra}) AS n FROM {q(ds)}
+            WHERE {q(org)} IS NOT NULL AND {_first(date)} IS NOT NULL AND {_first(amount)} IS NOT NULL) WHERE n > 1""")
     _note(
         b,
         "possible_duplicate",
@@ -120,13 +133,13 @@ def _note(b: Builder, kind: str, ds: str, title: str, why: str, rec: str) -> Non
         b.review(kind, ds, f"{title} in {ds}", why, rec, n)
 
 
-def _missing_months(b: Builder, ds: str, date: str) -> None:
+def _missing_months(b: Builder, ds: str, date: list[str]) -> None:
     """Gaps between the first and last month, per source folder."""
     from .build import q
 
     rows = b.con.execute(f"""
-      WITH m AS (SELECT regexp_replace(split_part(_file, '!', 1), '[^/]*$', '') AS folder, date_trunc('month', {q(date)})::DATE AS mth,
-                        count(*) AS n FROM {q(ds)} WHERE {q(date)} IS NOT NULL GROUP BY ALL),
+      WITH m AS (SELECT regexp_replace(split_part(_file, '!', 1), '[^/]*$', '') AS folder, date_trunc('month', {_first(date)})::DATE AS mth,
+                        count(*) AS n FROM {q(ds)} WHERE {_first(date)} IS NOT NULL GROUP BY ALL),
            big AS (SELECT folder, mth FROM m QUALIFY n >= 0.05 * median(n) OVER (PARTITION BY folder)),
            s AS (SELECT folder, min(mth) AS a, max(mth) AS z, count(*) AS k FROM big GROUP BY 1 HAVING count(*) >= 3)
       SELECT s.folder, list(g.d::DATE::VARCHAR ORDER BY g.d) FROM s,

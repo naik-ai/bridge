@@ -7,6 +7,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from .semantics import LOOKUP, phrase
+
 NUMERIC = re.compile(r"^\s*[-(+]?\s*[£$€₹¥]?\s*-?\d[\d,. ]*\)?%?-?\s*$")
 DATEISH = re.compile(r"^\s*(\d{4}-\d\d-\d\d.*|\d{1,2}[/.-](\d{1,2}|[A-Za-z]{3,9})[/.-]\d{2,4}.*)$")
 FULL_SCAN_ROWS = 100_000
@@ -152,6 +154,9 @@ def _block(
     typed_below = any(
         r[c] and is_value(r[c]) and not (body[h][c] and is_value(body[h][c])) for r in below for c in cols
     )
+    if header is not None and b < len(rows) and body[h + 1 :] and all(w < 2 for w in widths[h + 1 :]):
+        context += [c for r in body for c in r if c][:20]  # title lines such as "Payments during | May 2025"
+        return
     prev = regions[-1] if regions else None
     if prev and (header is None or not typed_below) and set(cols) <= set(prev.cols):
         prev.last = src[b - 1]  # same table continuing after a blank row
@@ -175,11 +180,35 @@ def _block(
             )
         )
     else:
-        names = unique_names(_names(rows, a + h, cols, merged, src, a))
+        base = _names(rows, a + h, cols, merged, src, a)
+        labels = _second_header(body, h, cols, target)
+        head = h
+        if labels:
+            better = sum(phrase(x) in LOOKUP for x in labels) > sum(phrase(x) in LOOKUP for x in base)
+            if better:
+                base, h = [x or y for x, y in zip(labels, base)], h + 1
+            head = h if better else h + 1
+        names = unique_names(base)
         ctx = context[-5:] + [c for r in body[:h] for c in r if c][:10]
-        first = src[a + h] + 1
+        first = src[a + head] + 1
         regions.append(Region(0, src[a + h], first, max(src[b - 1], first - 1), cols, names, ctx))
     context.clear()
+
+
+def _second_header(body: list, h: int, cols: list[int], target: float) -> list[str] | None:
+    """System exports often put readable labels, or units, under the field names. Such a row has words exactly
+    where every later row has numbers and dates."""
+    if len(body) < h + 5 or not _header_like(body[h + 1], cols) or sum(1 for c in cols if body[h + 1][c]) < target:
+        return None
+    below = body[h + 2 : h + 32]
+    typed = []
+    for c in cols:
+        got = [is_value(r[c]) for r in below if r[c]]
+        if len(got) >= 3 and sum(got) >= 0.8 * len(got):
+            typed.append(c)
+    if len(typed) < 2 or not all(body[h + 1][c] for c in typed):
+        return None
+    return [(body[h + 1][c] or "").strip() for c in cols]
 
 
 def row_status_sql(r: Region, sum_rows: list[int], header: list[str | None] | None) -> str:
@@ -188,7 +217,7 @@ def row_status_sql(r: Region, sum_rows: list[int], header: list[str | None] | No
     filled = " + ".join(f"({c} IS NOT NULL)::INT" for c in cs)
     first = f"trim(coalesce({', '.join(cs)}))"
     half = max(1, len(cs) // 2)
-    label = r"^(sub|grand|running|overall)?[\s-]*totals?\s*[:=]?$|^(sub|grand)[\s-]*totals?\b|^totals?\s+(for|of)\b"
+    label = r"^(sub|grand|running|overall)?[\s-]*totals?\s*[:=]?$|^(sub|grand)[\s-]*totals?\b|^totals?\s+(for|of)\b|^(count|sum)\s*[:=]$"
     parts = [f"WHEN ({filled}) = 0 THEN 'blank'"]
     if header:
         same = " AND ".join(f"{c} IS NOT DISTINCT FROM {_lit(h)}" for c, h in zip(cs, header))
