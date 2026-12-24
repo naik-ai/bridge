@@ -1379,16 +1379,17 @@ def test_lists_and_columns_lined_up_with_spaces(tmp_path):
     (tmp_path / "residuals.csv").write_text("".join(f"{i}.25e-02\n" for i in range(1, 30)))
     body = "".join(f"  {i}   {i * 2}.5    {i / 7:.4e}\n" for i in range(1, 30))
     (tmp_path / "survey.txt").write_text("popul  education  income\n" + body)
+    (tmp_path / "shops.csv").write_text("shop\n" + "".join(f"Shop number {i}\n" for i in range(9)))
     (tmp_path / "letter.txt").write_text("Dear all\nThe order of 3 items was late\nKind regards\nJo\n")
     ws = Workspace(tmp_path / "ws")
-    for f in ("rainfall.csv", "residuals.csv", "survey.txt", "letter.txt"):
+    for f in ("shops.csv", "rainfall.csv", "residuals.csv", "survey.txt", "letter.txt"):
         ws.add_path(tmp_path / f)
     build.update(ws)
     con = query.connect(ws)
     assert con.execute("SELECT count(*), sum(millimetres) FROM rainfall").fetchone() == (40, 800)
     assert con.execute("SELECT count(*), max(column_1)::DOUBLE FROM residuals").fetchone() == (29, 0.2925)
     assert con.execute("SELECT count(*), sum(education) FROM survey").fetchone() == (29, 884.5)
-    assert {t["name"] for t in query.tables(con)} == {"rainfall", "residuals", "survey"}
+    assert {t["name"] for t in query.tables(con)} == {"rainfall", "residuals", "shops", "survey"}
 
 
 def test_headings_that_leave_out_the_row_names(tmp_path):

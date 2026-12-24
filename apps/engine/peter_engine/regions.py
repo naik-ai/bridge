@@ -92,7 +92,7 @@ def find(
     if not width:
         return []
     whole = len(rows) == total_rows
-    if width == 1 and (one := _one_column(rows, src, last_src)):
+    if width == 1 and (one := _one_column(rows, src, last_src, "delimiter" in meta)):
         return [one]
     merged = meta.get("merged") or []
     blocks: list[tuple[int, int]] = []
@@ -117,15 +117,16 @@ def find(
     return regions
 
 
-def _one_column(rows: list[list], src: list[int], last_src: int) -> Region | None:
+def _one_column(rows: list[list], src: list[int], last_src: int, text_file: bool) -> Region | None:
     """A file that is one list of numbers, dates or names, with or without a heading."""
     at = [i for i, r in enumerate(rows) if r and r[0]]
     cells = [rows[i][0] for i in at]
     if len(at) < 5:
         return None
     if sum(map(is_value, cells[1:])) < 0.9 * (len(at) - 1):
-        if any(len(c) > 60 for c in cells) or len({*cells}) > 0.5 * len(cells):
-            return None  # lines of text differ from each other, and the names in a list of records come back
+        # Names are short. A sheet with one column of words is more often a page of notes than a list.
+        if not text_file or sum(len(c.split()) <= 8 for c in cells) < 0.9 * len(cells):
+            return None
     head = cells[0]
     if is_value(head) or head in cells[1:]:
         return Region(0, None, src[at[0]], last_src, [0], ["column 1"], issues=["no_header"])

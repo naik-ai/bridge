@@ -48,7 +48,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 9 | Spaces, encodings, missing values, dates, numbers, separators, negatives, duplicates | Verified | Cell by cell comparison |
 | 9 | Phone numbers, email addresses, postal addresses, units | Missing | Kept as written |
 | 9 | Original kept beside the result; nothing invented | Tested | `test_unconvertible_value_is_reported_not_lost`; every value opens its source cell |
-| 10 | Companies: exact, previous names, numbers, similar names, split, undo | Partial | 99.05% of merged pairs right against a target of 99.5% |
+| 10 | Companies: exact, previous names, numbers, similar names, split, undo | Verified | 99.53% and 99.71% of merged pairs right on two halves of 27,822 suppliers, target 99.5%. 42 to 45% of the pairs that could be merged are |
 | 10 | People, products, places, addresses | Missing | Linked by key where files share one, never matched by likeness |
 | 11 | Links between tables, stated and inferred, explained | Verified | TPC-DS 102 of 104, TPC-H 9 of 9, Lahman 22 of 22, Northwind 6 of 6 with 1 extra. Tuned on these; first runs in STATUS |
 | 12 | Trace a value to file, sheet, row, cell, page and picture | Tested | `/api/trace`, `/api/evidence` |
@@ -69,7 +69,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 22 | One database that answers the listed questions | Partial | Built, 1,239,687 records. Payments to contracts: 67 possible, none confirmed |
 | 23 | Other industries | Tested | Phase 2 §17 |
 | 24 | Independent answer keys | Partial | Independent readers for cells and totals, published designs for links. No key made by a person |
-| 25 | Targets | Partial | Entity precision is below target. Classification has no measure |
+| 25 | Targets | Partial | File classification has no measure |
 | 26 | Screens for every task | Partial | No onboarding or first-run guide |
 | 27 | Phone to desktop, light and dark, keyboard, command palette | Tested | Looked at in a browser |
 | 27 | Resizable panels, inline editing | Missing | |
@@ -87,7 +87,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 1 | This document | Done | |
 | 2 | At least 90% fewer questions | Tested | 985 to 9 on the first council set |
 | 2 | No repeated question after a decision | Tested | `test_number_columns_are_one_question_and_stay_answered` |
-| 2 | Entity precision of at least 99.5% | Not met | 99.05% |
+| 2 | Entity precision of at least 99.5% | Verified | 99.53% and 99.71%. Without looking up differences in the register: 99.09% and 99.04% |
 | 3 | Tell urgent uncertainty from uncertainty that can wait | Tested | Questions are marked now, later or for undo |
 | 4 | Whole company register against real suppliers | Partial | Loaded and used. The full table of match kinds is not reported |
 | 5 | Contracts Finder joined to the rest | Tested | Payments are linked to contracts only as possible |

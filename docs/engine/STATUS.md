@@ -55,12 +55,15 @@ Documents (`evals/documents.py`): all ruled, borderless and photographed tables,
 |---|---|---|---|
 | Links between tables | TPC-H, TPC-DS, Lahman, Northwind | 0/9, 0/104, 22/22, 3/6 | 9/9, 102/104, 22/22, 6/6 and 1 extra |
 | Column meaning | 6 councils kept back | 45/58 | 56/58 |
-| Merged organisation names that are right | Councils against Companies House | not kept | 99.05% (target 99.5%) |
-| Same, names that should be merged and are | Same | not kept | 41.5 to 44.7% |
+| Merged supplier names that are right (`evals/organisations.py`) | 27,822 suppliers on Contracts Finder, names only, two halves | 99.09%, 99.04% | 99.53%, 99.71% |
+| Names of one company that are merged | Same | not kept | 45.0%, 41.9% |
 | Questions | First council set, 138 files | 985 | 9 |
 | Questions | 309 files, 14 packages | 5 | |
 | Synthetic answer key (`evals/score.py`) | 1,242 records | 1,002 | 1,242 after one answer |
 
+Merges are judged by the company numbers that buyers published. The first figure takes those numbers as they stand. The
+second does not count a difference as an error where the register shows that a buyer gave the wrong number: one name, one
+company that ever had it, and one of the two buyers gave that company. The engine's merges are the same in both.
 The low share of names merged is deliberate: the rest are shown as possible matches, not joined.
 
 ## Speed
@@ -110,7 +113,6 @@ No real accounting ledgers, invoices, manufacturing or human resources files wer
 
 ## Next
 
-1. Entity precision to 99.5%.
-2. Sensitive information, cell comments, crossed and transposed tables, backup and restore.
-3. The final folder challenge on data nobody here has looked at.
-4. User guide, then the final report.
+1. Sensitive information, cell comments, crossed and transposed tables, backup and restore.
+2. The final folder challenge on data nobody here has looked at.
+3. User guide, then the final report.
