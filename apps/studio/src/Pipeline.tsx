@@ -125,7 +125,7 @@ export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; revi
   );
 }
 
-const SET_ASIDE: Record<string, string> = { page_edge: 'printed at the edge of every page', total: 'totals, not records', header: 'headings', repeated_header: 'headings repeated', outside_table: 'titles and notes outside a table', beside_table: 'cells beside a table' };
+const SET_ASIDE: Record<string, string> = { page_edge: 'printed at the edge of every page', deleted: 'marked as deleted in the file', total: 'totals, not records', header: 'headings', repeated_header: 'headings repeated', outside_table: 'titles and notes outside a table', beside_table: 'cells beside a table' };
 const HOW: Record<string, string> = { vocabulary: 'Known name', header: 'Kept as is', decision: 'Your decision' };
 function LayoutDetail({ l }: { l: Layout }) {
   return <>

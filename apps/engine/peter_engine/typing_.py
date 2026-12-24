@@ -82,7 +82,9 @@ METRICS = {
     "clipped": "clipped({v})",
     "bool": "lower(trim({v})) IN ('true','false','yes','no','y','n')",
     "lead0": r"regexp_matches(trim({v}), '^0\d')",
-    "big": r"length(regexp_replace({v}, '\D', '', 'g')) > 18",
+    # Too long for a number, unless it is a fraction written out in full: 0.000764238630508426 is one.
+    "big": r"length(regexp_replace({v}, '\D', '', 'g')) > 18 "
+    r"AND NOT regexp_full_match(trim({v}), '[-+]?\d{{0,15}}\.\d+([eE][-+]?\d+)?')",
     "money": r"regexp_matches({v}, '[£$€₹¥]|\d,\d{{3}}|^\(.*\)$')",
 }
 NUMBER_METRICS = {
@@ -102,6 +104,7 @@ DATE_METRICS = {
     "dmy": "{k} AND {d} IS NOT NULL",
     "mdy": "{k} AND {m} IS NOT NULL",
     "slashed": "regexp_matches(trim({v}), '" + SLASHED.replace("{", "{{").replace("}", "}}") + "')",
+    "version": r"regexp_full_match(trim({v}), '\d{{1,2}}\.\d\.\d{{1,2}}|\d\.\d{{1,2}}\.\d{{1,2}}|\d{{1,2}}\.\d{{1,2}}\.\d')",
     "serial": "{k} AND regexp_full_match(trim({v}), '[2-6]\\d{{4}}')",  # Excel's day number
     "timed": "{d}::TIME != TIME '00:00:00' OR {m}::TIME != TIME '00:00:00'",
 }
@@ -205,6 +208,8 @@ def _decide(p: dict, header: str) -> Kind:
         if rest.kind in ("date", "timestamp") and rest.fmt != "ambiguous":
             rest.fmt += "+serial"
         return rest
+    if p["version"] and max(p["dmy"], p["mdy"]) <= p["version"] and not re.search(r"\b(date|day|datum)\b", header):
+        return Kind("text")  # 3.11.9 is a version of something
     if max(p["dmy"], p["mdy"]) >= THRESHOLD * n:
         kind = "timestamp" if p["timed"] else "date"
         if not p["slashed"]:

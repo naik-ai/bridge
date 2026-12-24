@@ -590,13 +590,16 @@ def relationships(b: Builder) -> None:
         usable = [c for c, t in cols.items() if t in ("VARCHAR", "BIGINT") and not c.endswith(("_org_id", "party_id"))]
         if not usable:
             continue
-        row = con.execute(
-            "SELECT count(*), "
-            + ", ".join(f"count({q(c)}), count(DISTINCT {q(c)}), max(length({q(c)}::VARCHAR))" for c in usable)
-            + f" FROM {q(ds)}"
-        ).fetchone()
-        for i, c in enumerate(usable):
-            stats[(ds, c)] = (row[0], *row[1 + i * 3 : 4 + i * 3])
+        for some in (
+            usable[i : i + 60] for i in range(0, len(usable), 60)
+        ):  # the time to plan one query grows with the square of its columns
+            row = con.execute(
+                "SELECT count(*), "
+                + ", ".join(f"count({q(c)}), count(DISTINCT {q(c)}), max(length({q(c)}::VARCHAR))" for c in some)
+                + f" FROM {q(ds)}"
+            ).fetchone()
+            for i, c in enumerate(some):
+                stats[(ds, c)] = (row[0], *row[1 + i * 3 : 4 + i * 3])
     b.stats = stats
     keys = [(ds, c) for (ds, c), (n, nn, d, w) in stats.items() if n and n == nn == d and (w or 0) <= 60]
     b.keys = {}

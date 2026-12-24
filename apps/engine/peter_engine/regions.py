@@ -9,7 +9,7 @@ from typing import Any
 
 from .semantics import LOOKUP, phrase
 
-NUMERIC = re.compile(r"^\s*[-(+]?\s*[£$€₹¥]?\s*-?\d[\d,. ]*\)?%?-?\s*$")
+NUMERIC = re.compile(r"^\s*[-(+]?\s*[£$€₹¥]?\s*-?\d[\d,. ]*([eE][-+]?\d+)?\)?%?-?\s*$")
 DATEISH = re.compile(r"^\s*(\d{4}-\d\d-\d\d.*|\d{1,2}[/.-](\d{1,2}|[A-Za-z]{3,9})[/.-]\d{2,4}.*)$")
 FULL_SCAN_ROWS = 100_000
 
@@ -92,6 +92,8 @@ def find(
     if not width:
         return []
     whole = len(rows) == total_rows
+    if width == 1 and (one := _one_column(rows, src, last_src)):
+        return [one]
     merged = meta.get("merged") or []
     blocks: list[tuple[int, int]] = []
     start = None
@@ -113,6 +115,17 @@ def find(
     for i, r in enumerate(regions):
         r.idx = i
     return regions
+
+
+def _one_column(rows: list[list], src: list[int], last_src: int) -> Region | None:
+    """A file that is one list of numbers or dates, with or without a heading."""
+    at = [i for i, r in enumerate(rows) if r and r[0]]
+    if len(at) < 5 or sum(is_value(rows[i][0]) for i in at[1:]) < 0.9 * (len(at) - 1):
+        return None
+    head = rows[at[0]][0]
+    if is_value(head):
+        return Region(0, None, src[at[0]], last_src, [0], ["column 1"], issues=["no_header"])
+    return Region(0, src[at[0]], src[at[1]], last_src, [0], unique_names([head]))
 
 
 def _split_columns(block: list[list], width: int) -> list[list[int]]:
@@ -211,12 +224,20 @@ def _second_header(body: list, h: int, cols: list[int], target: float) -> list[s
     return [(body[h + 1][c] or "").strip() for c in cols]
 
 
+def joined(parts: list[str], op: str) -> str:
+    """a OR b OR c, bracketed in halves so that a table of thousands of columns does not nest thousands deep."""
+    if len(parts) <= 100:
+        return f" {op} ".join(parts)
+    half = len(parts) // 2
+    return f"({joined(parts[:half], op)}) {op} ({joined(parts[half:], op)})"
+
+
 def row_status_sql(
     r: Region, sum_rows: list[int], header: list[str | None] | None, edge_rows: list[int] | None = None
 ) -> str:
     """SQL CASE labelling each body row. Anything not 'record' is kept in _meta.rejected_rows."""
     cs = [f"c{c}" for c in r.cols]
-    filled = " + ".join(f"({c} IS NOT NULL)::INT" for c in cs)
+    filled = joined([f"({c} IS NOT NULL)::INT" for c in cs], "+")
     first = f"trim(coalesce({', '.join(cs)}))"
     half = max(1, len(cs) // 2)
     label = r"^(sub|grand|running|overall)?[\s-]*totals?\s*[:=]?$|^(sub|grand)[\s-]*totals?\b|^totals?\s+(for|of)\b|^(count|sum)\s*[:=]$"
@@ -224,15 +245,16 @@ def row_status_sql(
     if edge_rows:
         parts.append(f"WHEN _row IN ({','.join(map(str, edge_rows))}) THEN 'page_edge'")
     if header:
-        same = " AND ".join(f"{c} IS NOT DISTINCT FROM {_lit(h)}" for c, h in zip(cs, header))
+        same = joined([f"{c} IS NOT DISTINCT FROM {_lit(h)}" for c, h in zip(cs, header)], "AND")
         parts.append(f"WHEN {same} THEN 'repeated_header'")
     any_total = " OR ".join(f"regexp_matches(lower(trim({c})), '{label}')" for c in cs[:4])
     # Sparse as well as labelled: "Total Gas & Power Ltd" is a real supplier, not a total.
     parts.append(f"WHEN ({filled}) <= {half + 1} AND ({any_total}) THEN 'total'")
     parts.append(f"WHEN ({filled}) <= {half} AND regexp_matches(lower({first}), '\\stotal$') THEN 'total'")
     if len(cs) > 4:  # further along the row only a bare label counts, on a row with little else in it
-        bare = " OR ".join(
-            f"regexp_full_match(lower(trim({c})), '((sub|grand|overall)[\\s-]*)?totals?\\s*[:=]?')" for c in cs[4:]
+        bare = joined(
+            [f"regexp_full_match(lower(trim({c})), '((sub|grand|overall)[\\s-]*)?totals?\\s*[:=]?')" for c in cs[4:]],
+            "OR",
         )
         parts.append(f"WHEN ({filled}) <= {min(half, 3)} AND ({bare}) THEN 'total'")
     if sum_rows:

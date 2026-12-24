@@ -1323,3 +1323,69 @@ def test_small_differences_are_kept(tmp_path, cells, kind):
         assert [v for (v,) in con.execute("SELECT result FROM readings ORDER BY _row").fetchall()][
             : len(cells)
         ] == list(map(float, cells))
+
+
+def test_a_table_wider_than_any_database_allows(tmp_path):
+    heads = [f"gene_{i}" for i in range(3000)]
+    rows = [heads, *[[f"{r}.{i}" for i in range(3000)] for r in (1, 2)]]
+    (tmp_path / "expression.csv").write_text("\n".join(map(",".join, rows)))
+    (tmp_path / "wide.csv").write_text(  # under that limit, and still more than the parser nests
+        "\n".join(",".join(f"{'h' if r == 0 else r}{i}" for i in range(1400)) for r in range(4))
+    )
+    ws = Workspace(tmp_path / "ws")
+    for f in ("expression.csv", "wide.csv"):
+        ws.add_path(tmp_path / f)
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT count(*) FROM expression").fetchone() == (6000,)
+    q = "SELECT value FROM expression WHERE source_row = 3 AND source_column = 'gene_2999'"
+    assert str(con.execute(q).fetchone()[0]) == "2.2999"
+    assert con.execute("SELECT count(*), max(h1399) FROM wide").fetchone() == (3, 31399)
+
+
+def test_dbase_tables(tmp_path):
+    fields = [(b"NAME", b"C", 10), (b"BORN", b"D", 8), (b"SCORE", b"N", 6), (b"OK", b"L", 1)]
+    rows = [b" Ann       19900412  1.50T", b"*Gone      19900412  9.99F", b" Zo\xeb       20011231 12.25F"]
+    head = b"".join(n.ljust(11, b"\0") + k + bytes(4) + bytes([w]) + bytes(15) for n, k, w in fields) + b"\r"
+    size = 1 + sum(w for *_, w in fields)
+    start = bytes([3, 124, 1, 1]) + len(rows).to_bytes(4, "little") + (32 + len(head)).to_bytes(2, "little")
+    (tmp_path / "people.dbf").write_bytes(start + size.to_bytes(2, "little") + bytes(20) + head + b"".join(rows))
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "people.dbf")
+    build.update(ws)
+    con = query.connect(ws)
+    got = con.execute("SELECT name, born::VARCHAR, score::DOUBLE, ok, _row FROM people ORDER BY _row").fetchall()
+    assert got == [("Ann", "1990-04-12", 1.5, True, 1), ("Zoë", "2001-12-31", 12.25, False, 3)]
+    assert con.execute("SELECT affected FROM _meta.reviews WHERE kind='deleted_rows'").fetchall() == [(1,)]
+
+
+def test_dates_that_only_make_sense_one_way(tmp_path):
+    months = [f"{m}/1/{y}" for y in ("15", "16") for m in range(1, 13)]
+    (tmp_path / "prices.csv").write_text("period,cpi\n" + "".join(f"{d},{i}.5\n" for i, d in enumerate(months)))
+    (tmp_path / "software.csv").write_text("package,python\n" + "".join(f"p{i},3.{i}.{i + 1}\n" for i in range(1, 12)))
+    ws = Workspace(tmp_path / "ws")
+    for f in ("prices.csv", "software.csv"):
+        ws.add_path(tmp_path / f)
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT count(*) FROM prices WHERE day(period) = 1").fetchone() == (24,)
+    assert con.execute("SELECT max(period)::VARCHAR FROM prices").fetchone() == ("2016-12-01",)
+    assert con.execute("SELECT python FROM software ORDER BY _row LIMIT 1").fetchone() == ("3.1.2",)
+    assert not [k for (k,) in con.execute("SELECT kind FROM _meta.reviews WHERE need='now'").fetchall()]
+
+
+def test_lists_and_columns_lined_up_with_spaces(tmp_path):
+    (tmp_path / "rainfall.csv").write_text("MILLIMETRES\n" + "".join(f"{i}.5\n" for i in range(40)))
+    (tmp_path / "residuals.csv").write_text("".join(f"{i}.25e-02\n" for i in range(1, 30)))
+    body = "".join(f"  {i}   {i * 2}.5    {i / 7:.4e}\n" for i in range(1, 30))
+    (tmp_path / "survey.txt").write_text("popul  education  income\n" + body)
+    (tmp_path / "letter.txt").write_text("Dear all\nThe order of 3 items was late\nKind regards\nJo\n")
+    ws = Workspace(tmp_path / "ws")
+    for f in ("rainfall.csv", "residuals.csv", "survey.txt", "letter.txt"):
+        ws.add_path(tmp_path / f)
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT count(*), sum(millimetres) FROM rainfall").fetchone() == (40, 800)
+    assert con.execute("SELECT count(*), max(column_1)::DOUBLE FROM residuals").fetchone() == (29, 0.2925)
+    assert con.execute("SELECT count(*), sum(education) FROM survey").fetchone() == (29, 884.5)
+    assert {t["name"] for t in query.tables(con)} == {"rainfall", "residuals", "survey"}

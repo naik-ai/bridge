@@ -7,6 +7,7 @@ the engine set aside must be listed with a reason."""
 from __future__ import annotations
 
 import csv
+import io
 import re
 import sys
 import tempfile
@@ -20,7 +21,18 @@ from peter_engine.build import q
 from peter_engine.readers import detect_encoding
 from peter_engine.store import Workspace
 
-EMPTY = {"", "na", "n/a", "null", "none", "nan", "-", "#n/a"}
+EMPTY = {"", "na", "n/a", "null", "none", "nan", "nil", "-", "#n/a"}
+
+
+def rows_of(f: Path) -> list[list[str]]:
+    """The delimiter is the one that cuts most lines into the same number of cells, and more than one."""
+    text = f.read_bytes().decode(detect_encoding(f), "replace")
+    best = (0.0, ",")
+    for d in ",;\t|":
+        widths = Counter(len(r) for r in csv.reader(io.StringIO(text[:200_000], newline=""), delimiter=d) if r)
+        width, n = max(widths.items(), key=lambda x: (x[0] > 1, x[1]), default=(1, 0))
+        best = max(best, ((width > 1) * n / max(1, widths.total()), d), key=lambda x: x[0])
+    return list(csv.reader(io.StringIO(text, newline=""), delimiter=best[1]))
 
 
 def number(s: str) -> Decimal | None:
@@ -61,13 +73,12 @@ def main() -> None:
         tally, wrong = Counter(), []
         kept = Counter()
         invalid = set(con.execute("SELECT row_id, col FROM _meta.cell_issues").fetchall())
-        for r in ws.rows("SELECT path, status FROM sources WHERE ext='csv'"):
+        for r in ws.rows("SELECT path, status, sha FROM sources WHERE ext='csv'"):
             kept[r["status"]] += 1
             if r["status"] != "parsed":
                 continue
-            f = folder.parent / r["path"]
-            with f.open(encoding=detect_encoding(f), newline="") as fh:
-                rows = list(csv.reader(fh))
+            f = ws.blob(r["sha"])
+            rows = rows_of(f)
             tally["files"] += 1
             aside = dict(
                 con.execute("SELECT source_row, reason FROM _meta.rejected_rows WHERE file=?", [r["path"]]).fetchall()

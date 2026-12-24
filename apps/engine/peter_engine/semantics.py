@@ -223,6 +223,14 @@ def compatible(need: str | None, kind: str) -> bool:
     )
 
 
+# Words that mean something particular in a list of payments and nothing in particular elsewhere: the value of a
+# measurement is not an amount of money, and a product's category is not a kind of expense.
+VAGUE = {"value", "expenditure", "spend", "net", "gross", "net value", "gross value", "body", "council", "authority"}
+VAGUE |= {"service", "category", "purpose"}
+LEDGER = {"supplier_name", "supplier_id", "payment_date", "invoice_date", "posting_date", "transaction_date"}
+LEDGER |= {"invoice_ref", "transaction_ref", "vat_amount", "net_amount", "gross_amount"}
+
+
 def map_columns(
     names: list[str], kinds: list[str], decided: dict[str, str], family: str
 ) -> tuple[list[str], list[str], list[str]]:
@@ -232,10 +240,13 @@ def map_columns(
     conflicts: list[str] = []
     composed = _composed(names, kinds)
     pays_someone = "supplier_name" in composed.values() or any(LOOKUP.get(phrase(n)) == "supplier_name" for n in names)
+    ledger = pays_someone or any(LOOKUP.get(phrase(n)) in LEDGER for n in names if phrase(n) not in VAGUE)
     for n, k in zip(names, kinds):
         p = phrase(n)
         choice = decided.get(f"{family}|{p}") or decided.get(f"*|{p}")
         known = LOOKUP.get(p) or next((c for rx, c in VAT_BASIS if rx.search(p)), None)
+        if p in VAGUE and not ledger:
+            known = None
         if p in ("organisation name", "organization name") and pays_someone:
             known = "publisher_name"  # the supplier has its own column, so this is who is paying
         known = known or composed.get(n)
@@ -327,7 +338,9 @@ def squeeze(s: str) -> str:
 ANYWHERE = frozenset(
     "age category class code count date day factor freq frequency gender group id index key label length level mean month "
     "n name no number numeric obs observation order percent period rate rank row sample sd sex score state status subject "
-    "time total treatment trial type unit value values variable weight width year".split()
+    "time total treatment trial type unit value values variable weight width year "
+    "jan feb mar apr may jun jul aug sep sept oct nov dec january february march april june july august september october "
+    "november december mon tue wed thu fri sat sun q1 q2 q3 q4".split()
 )
 
 

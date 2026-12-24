@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import os
 import re
+import struct
 import tempfile
 import warnings
 import zipfile
@@ -17,7 +18,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
-from itertools import islice, zip_longest
+from itertools import chain, count, islice, zip_longest
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -25,6 +26,8 @@ from xml.etree import ElementTree as ET
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from .regions import is_value
 
 csv.field_size_limit(2**30)
 CORES = os.cpu_count() or 1
@@ -122,19 +125,36 @@ def detect_delimiter(sample: list[str], ext: str) -> str | None:
     return best
 
 
+def _spaced(sample: list[str]) -> bool:
+    """Numbers lined up with spaces. Every line has to hold as many of them, so that sentences are not taken for one."""
+    rows = [r for r in _records(sample, " ") if r]
+    if len(rows) < 3:
+        return False
+    (width, n), *_ = Counter(map(len, rows)).most_common(1)
+    body = [c for r in rows[1:] for c in r]
+    return width > 1 and n >= 0.95 * len(rows) and sum(map(is_value, body)) >= 0.7 * len(body)
+
+
+def _records(lines: Iterable[str], delim: str) -> Iterator[list[str]]:
+    lines = (ln.replace("\0", "") for ln in lines)
+    if delim == " ":
+        return csv.reader((ln.strip().replace("\t", " ") for ln in lines), delimiter=" ", skipinitialspace=True)
+    return csv.reader(lines, delimiter=delim)
+
+
 def read_delimited(path: Path, ext: str) -> list[Grid]:
     enc = detect_encoding(path)
     with path.open(encoding=enc, errors="replace", newline="") as f:
         sample = [line for _, line in zip(range(300), f)]
     if not "".join(sample).strip():
         raise Unreadable("File is empty", "empty")
-    delim = detect_delimiter(sample, ext)
+    delim = detect_delimiter(sample, ext) or (" " if _spaced(sample) else None)
     if delim is None:
         if ext == "txt":
             raise Unreadable("Free text with no table structure", "unsupported")
         delim = ","
     meta = {"encoding": enc, "delimiter": delim}
-    if path.stat().st_size > LARGE_CSV and enc == "utf-8-sig":
+    if path.stat().st_size > LARGE_CSV and enc == "utf-8-sig" and delim != " ":
         width = max(len(r) for r in csv.reader(sample, delimiter=delim))
         return [Grid("", "csv", meta={**meta, "width": width, "large": True})]
     if path.stat().st_size > LARGE_CSV:
@@ -145,7 +165,7 @@ def read_delimited(path: Path, ext: str) -> list[Grid]:
 def _python_csv(path: Path, enc: str, delim: str, meta: dict) -> Grid:
     rows, nos, bad = [], [], 0
     with path.open(encoding=enc, errors="replace", newline="") as f:
-        for i, r in enumerate(csv.reader((ln.replace("\0", "") for ln in f), delimiter=delim), 1):
+        for i, r in enumerate(_records(f, delim), 1):
             bad += any("\ufffd" in c for c in r)
             rows.append([text(c) for c in r])
             nos.append(i)
@@ -701,10 +721,63 @@ def read_duckdb(path: Path, ext: str) -> list[Grid]:
         con.close()
 
 
+def read_dbf(path: Path, ext: str) -> list[Grid]:
+    """dBase tables, which map data is still published in. A record marked as deleted there is set aside."""
+    raw = path.read_bytes()
+    if len(raw) < 33:
+        raise Unreadable("File is empty", "empty")
+    n, start, size = int.from_bytes(raw[4:8], "little"), *struct.unpack("<HH", raw[8:12])
+    fields, at = [], 1
+    for i in range(32, start - 1, 32):
+        d = raw[i : i + 32]
+        if len(d) < 32 or d[0] == 0x0D:
+            break
+        name, kind, width = d[:11].split(b"\0")[0].decode("latin-1").strip(), chr(d[11]), d[16]
+        width += d[17] * 256 if kind == "C" else 0
+        fields.append((name, kind, at, width))
+        at += width
+    if not fields or at > size:
+        raise Unreadable("This is not a dBase table")
+    try:
+        raw.decode("utf-8")
+        enc = "utf-8"
+    except UnicodeDecodeError:
+        enc = {0x01: "cp437", 0x02: "cp850", 0xC9: "cp1251"}.get(raw[29], "cp1252")
+
+    def value(kind: str, b: bytes) -> str | None:
+        if kind == "I" and len(b) == 4:
+            return str(int.from_bytes(b, "little", signed=True))
+        if kind in "BO" and len(b) == 8:
+            return text(struct.unpack("<d", b)[0])
+        s = b.replace(b"\0", b"").decode(enc, "replace").strip()
+        if kind == "D" and re.fullmatch(r"\d{8}", s):
+            return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+        if kind == "L":
+            return {"T": "true", "Y": "true", "F": "false", "N": "false"}.get(s.upper())
+        if kind in "NF" and set(s) == {"*"}:
+            return "###"  # too wide for its column when it was saved, so the value is lost
+        return s or None
+
+    rows, nos, gone = [], [], []
+    for i in range(n):
+        r = raw[start + i * size : start + (i + 1) * size]
+        if len(r) < size - 1:
+            raise Unreadable(f"The file ends after {i:,} of its {n:,} records")
+        if r[:1] == b"*":
+            gone.append(i + 1)
+        rows.append([value(k, r[a : a + w]) for _, k, a, w in fields])
+        nos.append(i + 1)
+    meta = {"encoding": enc} | ({"deleted_rows": gone} if gone else {})
+    if notes := [name for name, k, *_ in fields if k in "MG"]:
+        meta["memo_columns"] = notes
+    return [Grid("", "dbf", rows, nos, header=[f[0] for f in fields], meta=meta)]
+
+
 READERS = {
+    "dbf": read_dbf,
     **dict.fromkeys(["csv", "tsv", "txt"], read_delimited),
     **dict.fromkeys(["xlsx", "xlsm", "xls", "xlsb", "xltx", "xltm", "xlt", "ods"], read_excel),
-    **dict.fromkeys(["json", "jsonl", "ndjson"], read_json),
+    **dict.fromkeys(["json", "jsonl", "ndjson", "geojson"], read_json),
     "pdf": read_pdf,
     **dict.fromkeys(["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"], read_image),
     "parquet": read_parquet,
@@ -774,7 +847,7 @@ def _large_csv(g: Grid, out: Path, source: Path) -> tuple[int, int]:
     width = g.meta.pop("width", None)
     g.meta.pop("large")
     enc, delim = g.meta["encoding"], g.meta["delimiter"]
-    if width:
+    if width and width <= WIDEST:
         cols = lambda n: ", ".join(f"'c{i}': 'VARCHAR'" for i in range(n))
         for uneven in (False, True):
             con = duckdb.connect()
@@ -795,9 +868,11 @@ def _large_csv(g: Grid, out: Path, source: Path) -> tuple[int, int]:
 
     def lines() -> Iterator[list[str]]:
         with source.open(encoding=enc, errors="replace", newline="") as f:
-            yield from csv.reader((ln.replace("\0", "") for ln in f), delimiter=delim)
+            yield from _records(f, delim)
 
     width = max((len(r) for r in lines()), default=0)
+    if width > WIDEST:
+        return _stand_up(((i, [text(c) for c in r]) for i, r in enumerate(lines(), 1)), out, g)
     names = ["_row", "_page", "_parent", *(f"c{i}" for i in range(width))]
     schema = pa.schema(list(zip(names, [pa.int64(), pa.int32(), pa.int64(), *[pa.string()] * width])))
     n = bad = 0
@@ -815,6 +890,44 @@ def _large_csv(g: Grid, out: Path, source: Path) -> tuple[int, int]:
     return n, width
 
 
+WIDEST = 1500  # PostgreSQL allows 1,600 columns, and a few of them are the engine's own
+
+
+def _stand_up(rows: Iterable[tuple[int, list[str | None]]], out: Path, g: Grid) -> tuple[int, int]:
+    """A table with thousands of columns fits in no database and holds a list or a matrix written across the page.
+    It is kept as one line per cell: which row, which column, and the value."""
+    rows = iter(rows)
+    first, second = next(rows, (1, [])), next(rows, None)
+    names = first[1]
+    rows = rows if second is None else chain([second], rows)
+    headed = (
+        second
+        and len({*names}) == len(names)
+        and None not in names
+        and not any(re.fullmatch(r"[-+.\deE]+", c) for c in names)
+    )
+    if not headed:
+        rows, names = chain([first], rows), []
+    cells = (
+        (str(no), names[i] if i < len(names) else str(i + 1), v)
+        for no, r in rows
+        for i, v in enumerate(r)
+        if v is not None
+    )
+    keys = ["_row", "_page", "_parent", "c0", "c1", "c2"]
+    schema = pa.schema(list(zip(keys, [pa.int64(), pa.int32(), pa.int64(), *[pa.string()] * 3])))
+    n = 0
+    with pq.ParquetWriter(out, schema) as w:
+        batch = [("source_row", "source_column", "value")]
+        while batch := [*batch, *islice(cells, 200_000)]:
+            k = len(batch)
+            data = [range(n + 1, n + k + 1), [None] * k, [None] * k, *zip(*batch)]
+            w.write_table(pa.table([pa.array(d, t) for d, t in zip(data, schema.types)], schema=schema))
+            n, batch = n + k, []
+    g.meta["stood_up"] = True
+    return n, 3
+
+
 def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
     """Persist a grid as text-only parquet and return (rows, columns)."""
     if g.meta.get("large"):
@@ -828,6 +941,8 @@ def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
             con.close()
     rows, n = g.rows or [], len(g.rows or [])
     width = max((len(r) for r in rows), default=0)
+    if width > WIDEST and g.kind not in ("json", "xml", "avro", "sql"):
+        return _stand_up(zip(g.row_no or count(1), rows), out, g)
     cols: dict[str, pa.Array] = {
         "_row": pa.array(g.row_no or [], pa.int64()),
         "_page": pa.array(g.page or [None] * n, pa.int32()),

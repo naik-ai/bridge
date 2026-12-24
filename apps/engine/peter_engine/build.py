@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import chain, combinations
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -312,6 +312,35 @@ class Builder:
                     "Nothing, unless those records matter.",
                     1,
                 )
+            if meta.get("deleted_rows"):
+                self.review(
+                    "deleted_rows",
+                    g["id"],
+                    f"{len(meta['deleted_rows']):,} deleted records in {where}",
+                    "The program that saved this file marked them as deleted without removing them. They are set aside.",
+                    "Nothing, unless they should not have been deleted.",
+                    len(meta["deleted_rows"]),
+                )
+            if meta.get("memo_columns"):
+                self.review(
+                    "memo_columns",
+                    g["id"],
+                    f"Long notes are missing from {where}",
+                    f"{', '.join(meta['memo_columns'])} are kept in a second file (.dbt or .fpt) that is not read. The "
+                    "columns hold its page numbers.",
+                    "Save the table as CSV if the notes matter.",
+                    g["nrows"],
+                )
+            if meta.get("stood_up"):
+                self.review(
+                    "stood_up",
+                    g["id"],
+                    f"{where} is too wide for a table",
+                    f"No database takes more than {readers.WIDEST:,} columns, so each value is a record of its own that "
+                    "says which row and column it came from.",
+                    "Nothing. Filter by source_row or source_column to find a value.",
+                    g["nrows"],
+                )
             if meta.get("auto"):
                 self.auto_pages[
                     (src["path"].split("/")[1] if "/" in src["path"] else src["path"], meta["auto"]["kind"])
@@ -387,10 +416,12 @@ class Builder:
                     r,
                     meta.get("sum_rows") or [],
                     header_cells.get(r.idx) if header_cells else None,
-                    meta.get("edge_rows"),
+                    meta.get("edge_rows") or [],
                 )
                 if meta.get("header"):
                     st = "'record'"
+                if gone := meta.get("deleted_rows"):
+                    st = f"CASE WHEN _row IN ({','.join(map(str, gone))}) THEN 'deleted' ELSE {st} END"
                 self.parts.append(Part(f"{g['id']}_{r.idx}", g, src, r, st))
             self.unplaced.append({"grid": g, "parts": self.parts[before:]})
         for (site, kind), gs in self.auto_pages.items():
@@ -410,7 +441,7 @@ class Builder:
     def body(self, p: Part, extra: str = "") -> str:
         """Rows of one table, labelled."""
         cols = ", ".join(f"c{c}" for c in p.region.cols)
-        nonempty = " OR ".join(f"c{c} IS NOT NULL" for c in p.region.cols)
+        nonempty = regions.joined([f"c{c} IS NOT NULL" for c in p.region.cols], "OR")
         multi = self.per_grid[p.grid["id"]] > 1
         side = f" AND ({nonempty})" if multi else ""
         return (
@@ -464,12 +495,24 @@ class Builder:
                 stats = profile_many(con, "_t_pile", {i: len(p.region.cols) for i, p in enumerate(some)})
                 return [(p, counts[i], stats[i]) for i, p in enumerate(some)]
 
+            failed: list[tuple[Part, str]] = []
+
+            def careful(some: list[Part]) -> list[tuple]:
+                """One table that cannot be worked out never stops the others."""
+                try:
+                    return work_many(some) if len(some) > 1 or some[0] not in large else work(some[0])
+                except duckdb.Error as e:
+                    if len(some) == 1:
+                        failed.append((some[0], str(e).splitlines()[0]))
+                        return []
+                    return [r for p in some for r in careful([p])]
+
             saved = []
             with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
                 small = [p for p in todo if p.region.last - p.region.first < 2 * SAMPLE]
                 piles = [small[i : i + 100] for i in range(0, len(small), 100)]
                 large = [p for p in todo if p.region.last - p.region.first >= 2 * SAMPLE]
-                results = (r for rs in chain(pool.map(work_many, piles), pool.map(work, large)) for r in rs)
+                results = (r for rs in pool.map(careful, [*piles, *([p] for p in large)]) for r in rs)
                 for i, (p, counts, stats) in enumerate(results, 1):
                     p.counts = counts
                     p.kinds = [decide(s, semantics.phrase(n)) for s, n in zip(stats, p.region.names)]
@@ -478,6 +521,16 @@ class Builder:
                         self.progress(f"Typing columns {i}/{len(todo)}")
             with self.ws.db() as c:
                 c.executemany("INSERT OR REPLACE INTO profiles VALUES(?,?,?,?)", saved)
+            for p, why in failed:
+                self.parts.remove(p)
+                self.review(
+                    "file",
+                    p.id,
+                    f"A table in {p.grid['where']} could not be read",
+                    why,
+                    "Its rows are kept with the rows that are outside any table. Every other table was loaded.",
+                    p.region.last - p.region.first + 1,
+                )
         keep = []
         for p in self.parts:
             # Unnamed columns with nothing in them are layout, not data.
@@ -855,12 +908,28 @@ class Builder:
         for p, i in unsure:
             way = self._named_month(p, i)
             said = "the month in the file name"
+            if not way and (way := self._first_of_month(p, i)):
+                said = "every date is the first of a month"
             if not way and len(ways[_folder_path(p)]) == 1 and _folder(p):
                 (way,) = ways[_folder_path(p)]
                 said = "other files in this folder"
             if way:
                 p.kinds[i] = Kind(p.kinds[i].kind, way)
                 p.date_source[p.keys[i]] = said
+
+    def _first_of_month(self, p: Part, i: int) -> str | None:
+        """1/1/85, 2/1/85 and so on for years is one figure a month. Read the other way, all of it happened in January."""
+        c = f"c{p.region.cols[i]}"
+        a, b, months_a, months_b, years = self.con.execute(
+            "SELECT max(a), max(b), count(DISTINCT a), count(DISTINCT b), count(DISTINCT y) FROM (SELECT x[1]::INT AS a, "
+            f"x[2]::INT AS b, x[3] AS y FROM (SELECT regexp_extract_all({c}, '\\d+') AS x FROM {self.body(p)} "
+            f"WHERE _status='record' AND regexp_matches(trim({c}), '{typing_.SLASHED}')))"
+        ).fetchone()
+        if years < 2 or {a, b} == {1}:
+            return None
+        if b == 1 and months_a >= 4:
+            return "mdy"
+        return "dmy" if a == 1 and months_b >= 4 else None
 
     def _named_month(self, p: Part, i: int) -> str | None:
         name = Path(p.source["path"].split("!")[-1]).stem + " " + (p.grid["sheet"] or "")
@@ -1068,6 +1137,7 @@ class Builder:
                 f"CREATE TABLE {q(ds)}(_id VARCHAR, _parent_id VARCHAR, _file VARCHAR, _sheet VARCHAR, "
                 f"_row BIGINT, _page INT, _part VARCHAR, _fp UBIGINT, {cols})"
             )
+            self.plan_for(len(types))
             alike: dict[tuple, list[Part]] = defaultdict(list)  # files that load with the same SQL are loaded together
             for p in parts:
                 exprs, vals = [], []
@@ -1105,8 +1175,14 @@ class Builder:
                             f"INSERT INTO _meta.rejected_rows SELECT _path, _sheet, _pid, _row, _status, "
                             f"to_json([{bad}]) FROM {body} WHERE _status NOT IN ('record','blank')"
                         )
+        self.plan_for(0)
         self._outside()
         self.con.execute("COMMIT")
+
+    def plan_for(self, columns: int) -> None:
+        """DuckDB looks for repeated expressions by comparing each with all others. That saves work on long tables, and
+        on wide ones takes far longer than the query itself."""
+        self.con.execute(f"SET disabled_optimizers='{'common_subexpressions' if columns > 60 else ''}'")
 
     def _bodies(self, parts: list[Part], by_grid: dict[str, Part]) -> str:
         """Rows of several tables with the same columns in the same places, labelled, each with where it came from."""
@@ -1133,7 +1209,7 @@ class Builder:
         )
         p = parts[0]
         cols = ", ".join(f"c{c}" for c in p.region.cols)
-        some = " OR ".join(f"c{c} IS NOT NULL" for c in p.region.cols)
+        some = regions.joined([f"c{c} IS NOT NULL" for c in p.region.cols], "OR")
         side = f" AND ({some})" if self.per_grid[p.grid["id"]] > 1 else ""
         files = ", ".join(f"'{readers.sql_str(f)}'" for f in dict.fromkeys(p.path for p in parts))
         return (
@@ -1153,7 +1229,7 @@ class Builder:
         cells = ", ".join(f"{{'col': '{k}', 'raw': c{c}, 'as': '{types[k]}', 'bad': {test}}}" for k, c, test in bad)
         self.con.execute(
             f"INSERT INTO _meta.cell_issues SELECT '{ds}', id, x.col, x.raw, x.\"as\" FROM (SELECT md5(_pid || ':' || _row) "
-            f"AS id, unnest([{cells}]) AS x FROM {body} WHERE _status='record' AND ({' OR '.join(t for *_, t in bad)})) "
+            f"AS id, unnest([{cells}]) AS x FROM {body} WHERE _status='record' AND ({regions.joined([t for *_, t in bad], 'OR')})) "
             "WHERE x.bad"
         )
 
