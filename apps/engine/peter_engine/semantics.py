@@ -194,7 +194,8 @@ VAT_BASIS = [
 ]
 WRITTEN = {re.sub(r"\W+", "", n): n for n in LOOKUP if " " in n}  # vocabulary by letters alone
 REFERENCE = re.compile(r"(^|_)(ref|reference)(_|$)")
-NOISE = {"gbp", "usd", "eur", "£", "$", "€", "the"}
+CURRENCY = {"gbp", "usd", "eur", "£", "$", "€"}
+NOISE = CURRENCY | {"the"}
 
 
 def phrase(header: str) -> str:
@@ -293,7 +294,9 @@ def _composed(names: list[str], kinds: list[str]) -> dict[str, str]:
         sums = [
             n
             for n, k in zip(names, kinds)
-            if compatible("number", k) and k != "empty" and SUMS & {*words[n]} and SUM_GLUE >= {*words[n]}
+            if compatible("number", k)
+            and k != "empty"
+            and (SUMS & {*words[n]} and SUM_GLUE >= {*words[n]} or {*words[n]} <= CURRENCY)
         ]
         if len(sums) == 1:
             out[sums[0]] = "amount"
@@ -337,7 +340,8 @@ OTHER_RECORD = re.compile(
 OTHER_FILE = re.compile(r"\b(orders?|contracts?|tenders?|quotes?|refunds?|budgets?|forecasts?|income)\b")
 INVOICES = re.compile(r"\binvoices?\b")
 CARD_FILE = re.compile(r"\b(cards?|p ?cards?)\b")
-CARD = re.compile(r"(^|_)(mcc|merchant_category\w*|cardholder\w*|card_holder\w*|card_number)(_|$)")
+CARD = re.compile(r"(^|_)(mcc|cardholder\w*|card_holder\w*|card_number)(_|$)")
+CARDISH = re.compile(r"(^|_)merchant_category(_|$)")  # some publishers sort all their spending by it
 
 
 def record_kind(kinds: dict[str, str], places: list[str]) -> str | None:
@@ -345,14 +349,15 @@ def record_kind(kinds: dict[str, str], places: list[str]) -> str | None:
     them are needed, and any sign of another kind of record (a contract, an order, an invoice list) rules it out."""
     money = any(k in kinds and compatible("number", kinds[k]) for k in MONEY)
     when = any(_family(t) == "date" or k.endswith("_date") for k, t in kinds.items()) or "period" in kinds
-    sorted_by = any(map(CLASSIFIED.search, kinds)) or any(map(CARD.search, kinds))
+    sorted_by = any(rx.search(k) for rx in (CLASSIFIED, CARD, CARDISH) for k in kinds)
     if not ("supplier_name" in kinds and money and when and sorted_by):
         return None
     most = lambda rx: 2 * sum(bool(rx.search(phrase(p))) for p in places) > len(places)
     other = [k for k in kinds if OTHER_RECORD.search(k) and not (k == "contract" and "payment_date" in kinds)]
     if other or most(OTHER_FILE):
         return None
-    if any(map(CARD.search, kinds)) or most(CARD_FILE):
+    all_spending = any(map(CLASSIFIED.search, kinds))
+    if any(map(CARD.search, kinds)) or most(CARD_FILE) or (any(map(CARDISH.search, kinds)) and not all_spending):
         return "card_transactions"
     if most(INVOICES) and "payment_date" not in kinds:
         return None  # what was billed, which may not have been paid

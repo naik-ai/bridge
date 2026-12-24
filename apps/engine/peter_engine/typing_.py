@@ -65,8 +65,10 @@ MACROS = [
     f"CREATE OR REPLACE TEMP MACRO d_mdy(x) AS coalesce(try_strptime(trim(x), {_fmts(MDY)}), d_iso(x))",
     r"CREATE OR REPLACE TEMP MACRO d_serial(x) AS CASE WHEN regexp_full_match(trim(x), '[2-6]\d{4}') "
     "THEN (DATE '1899-12-30' + trim(x)::INT)::TIMESTAMP END",
-    # A cell printed as ##### was too narrow for its value, so the value is unknown and says nothing about its column.
-    "CREATE OR REPLACE TEMP MACRO clipped(x) AS regexp_full_match(trim(coalesce(x, '')), '#{3,}')",
+    # A cell printed as ##### was too narrow for its value, and #REF! is a formula that failed. Either way the value is
+    # unknown and says nothing about its column.
+    r"CREATE OR REPLACE TEMP MACRO clipped(x) AS regexp_full_match(trim(coalesce(x, '')), "
+    r"'#{3,}|#(REF!|N/A|VALUE!|DIV/0!|NAME\?|NUM!|NULL!|SPILL!|CALC!|FIELD!|BLOCKED!)')",
     f"CREATE OR REPLACE TEMP MACRO blank(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS})",
     f"CREATE OR REPLACE TEMP MACRO blank_typed(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS_TYPED})",
 ]

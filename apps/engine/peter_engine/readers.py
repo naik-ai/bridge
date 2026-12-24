@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import re
 import tempfile
+import warnings
 import zipfile
 from bisect import bisect_left
 from collections import Counter
@@ -16,7 +17,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -30,6 +31,10 @@ DELIMITERS = [",", "\t", ";", "|"]
 LARGE_CSV = 50 * 1024**2
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 RID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+
+EXPANDED = 500 * 1024**2  # text in one workbook
+UNPACKED = 300 * 1024**2  # workbooks larger than this once unzipped are not gone through cell by cell
 
 
 class Unreadable(Exception):
@@ -88,7 +93,17 @@ def detect_encoding(path: Path) -> str:
             dec.decode(b"", True)
             return "utf-8-sig"
         except UnicodeDecodeError:
-            return "cp1252"
+            f.seek(0)
+            # In files from DOS-era systems the pound sign is the byte that Windows uses for the letter œ, which
+            # only ever stands inside a word.
+            pound = word = False
+            tail = b""
+            while chunk := f.read(2**20):
+                part = tail + chunk
+                pound |= b"\x9c" in part
+                word |= bool(re.search(rb"[A-Za-z\x80-\xff]\x9c|\x9c[A-Za-z\x80-\xff]|\xa3", part))
+                tail = part[-1:]
+            return "cp850" if pound and not word else "cp1252"
 
 
 def detect_delimiter(sample: list[str], ext: str) -> str | None:
@@ -147,15 +162,22 @@ def _xlsx_facts(path: Path) -> tuple[dict[str, dict], dict]:
         names = set(z.namelist())
         book["macros"] = any(n.endswith("vbaProject.bin") for n in names)
         book["external_links"] = sum(bool(re.match(r"xl/externalLinks/[^/]+\.xml$", n)) for n in names)
-        if "xl/workbook.xml" not in names or sum(i.file_size for i in z.infolist()) > 300 * 1024**2:
+        if "xl/workbook.xml" not in names:
             return sheets, book
+        large = sum(i.file_size for i in z.infolist()) > UNPACKED
         rels = {r.get("Id"): r.get("Target", "") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
         for s in ET.fromstring(z.read("xl/workbook.xml")).iterfind(".//m:sheet", NS):
             target = rels.get(s.get(RID), "").lstrip("/")
             target = target if target.startswith("xl/") else f"xl/{target}"
-            facts = {"formulas": 0, "uncached_formulas": 0, "hidden_rows": [], "sum_rows": []}
+            facts = {"formulas": 0, "uncached_formulas": 0, "hidden_rows": [], "sum_rows": [], "errors": []}
             sheets[s.get("name", "")] = facts
             if target not in names:
+                continue
+            if large:  # too big to go through cell by cell here, but failed formulas must still be reported
+                with z.open(target) as f:
+                    facts["errors_unplaced"] = sum(
+                        chunk.count(b' t="e"') for chunk in iter(lambda f=f: f.read(2**24), b"")
+                    )
                 continue
             with z.open(target) as f:
                 for _, el in ET.iterparse(f):
@@ -164,7 +186,11 @@ def _xlsx_facts(path: Path) -> tuple[dict[str, dict], dict]:
                     r = int(el.get("r") or 0)
                     if el.get("hidden") in ("1", "true"):
                         facts["hidden_rows"].append(r)
+                    at = 0
                     for c in el:
+                        at = _column(c.get("r")) or at + 1
+                        if c.get("t") == "e":
+                            facts["errors"].append((r, at, c.findtext("m:v", "", NS)))
                         fx = c.find("m:f", NS)
                         if fx is None:
                             continue
@@ -183,15 +209,92 @@ def _xlsx_facts(path: Path) -> tuple[dict[str, dict], dict]:
     return sheets, book
 
 
+def _zipped(path: Path) -> bool:
+    """An old .xls can hold a small zip file inside, so only the first bytes tell the formats apart."""
+    with path.open("rb") as f:
+        return f.read(4) == b"PK\x03\x04"
+
+
+def _column(ref: str | None) -> int:
+    n = 0
+    for ch in ref or "":
+        if not ch.isalpha():
+            break
+        n = n * 26 + ord(ch.upper()) - 64
+    return n
+
+
+def _other_excel(path: Path) -> dict[str, dict]:
+    """The same workbook through a second reader, for files the fast one refuses and for facts it leaves out."""
+    out: dict[str, dict] = {}
+    if _zipped(path):
+        import openpyxl
+
+        with zipfile.ZipFile(path) as z:
+            if sum(i.file_size for i in z.infolist()) > UNPACKED:
+                raise ValueError("too large for the second reader")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wb = openpyxl.load_workbook(path, data_only=True)
+        for s in wb.worksheets:
+            rows = [[text(v) for v in r] for r in s.iter_rows(min_row=1, min_col=1, values_only=True)]
+            out[s.title] = {"rows": rows, "errors": [], "visible": s.sheet_state == "visible"}
+        return out
+    import xlrd
+
+    with open(os.devnull, "w") as quiet:
+        wb = xlrd.open_workbook(str(path), logfile=quiet)
+    for s in wb.sheets():
+        rows, errors = [], []
+        for r in range(s.nrows):
+            line: list[str | None] = []
+            for c in range(s.row_len(r)):
+                kind, v = s.cell_type(r, c), s.cell_value(r, c)
+                if kind == xlrd.XL_CELL_DATE:
+                    try:
+                        v = xlrd.xldate.xldate_as_datetime(v, wb.datemode)
+                        v = v.time() if v.year < 1900 else v
+                    except (ValueError, OverflowError):
+                        pass
+                elif kind == xlrd.XL_CELL_BOOLEAN:
+                    v = bool(v)
+                elif kind == xlrd.XL_CELL_ERROR:
+                    v = xlrd.error_text_from_code.get(v, "#N/A")
+                    errors.append((r + 1, c + 1, v))
+                line.append(text(v))
+            rows.append(line)
+        out[s.name] = {"rows": rows, "errors": errors, "visible": s.visibility == 0, "old": wb.biff_version < 80}
+    return out
+
+
 def read_excel(path: Path, ext: str) -> list[Grid]:
     from python_calamine import CalamineError, CalamineWorkbook
 
+    whole = lambda sheets: [
+        Grid(n, "excel", s["rows"], list(range(1, len(s["rows"]) + 1)), meta={"visible": s["visible"]})
+        for n, s in sheets.items()
+    ]
     try:
         wb = CalamineWorkbook.from_path(str(path))
     except (CalamineError, OSError, ValueError) as e:
-        raise Unreadable(f"Workbook could not be opened: {e}") from e
+        if "password" in str(e):
+            raise Unreadable("The workbook is protected by a password") from e
+        try:
+            return _bounded(path, whole(_other_excel(path)))
+        except Unreadable:
+            raise
+        except Exception:  # neither reader can open it; the first one's reason is shown
+            raise Unreadable(f"Workbook could not be opened: {e}") from e
+    second: dict[str, dict] | None = None
+    if not _zipped(path):  # the old binary format, where only the second reader reports failed formulas
+        try:
+            second = _other_excel(path)
+        except Exception:
+            second = {}
+        if any(s["old"] for s in second.values()):  # before Excel 97, where the fast reader mistakes numbers for dates
+            return whole(second)
     facts, book = ({}, {})
-    if zipfile.is_zipfile(path) and ext != "xlsb":
+    if _zipped(path) and ext != "xlsb":
         try:
             facts, book = _xlsx_facts(path)
         except (ET.ParseError, KeyError, zipfile.BadZipFile) as e:
@@ -200,19 +303,48 @@ def read_excel(path: Path, ext: str) -> list[Grid]:
     for m in wb.sheets_metadata:
         meta = {**book, **facts.get(m.name, {}), "visible": "Visible" in str(m.visible)}
         if "Work" not in str(m.typ):
-            out.append(Grid(m.name, "excel", [], [], meta={**meta, "skipped": f"{m.typ} has no cells"}))
+            out.append(Grid(m.name, "excel", [], [], meta={**meta, "skipped": f"{m.typ} is not a sheet of data"}))
             continue
+        errors = meta.pop("errors", []) or (second or {}).get(m.name, {}).get("errors", [])
         try:
             sh = wb.get_sheet_by_name(m.name)
             data = sh.to_python(skip_empty_area=False)
         except Exception as e:  # calamine raises several types on damaged sheets
+            if second is None:
+                try:
+                    second = _other_excel(path)
+                except Exception:
+                    second = {}
+            if m.name in second:
+                out += whole({m.name: second[m.name]})
+                continue
             out.append(Grid(m.name, "excel", [], [], meta={**meta, "error": str(e)}))
             continue
         rows = [[text(c) for c in r] for r in data]
+        for i, line in enumerate((second or {}).get(m.name, {}).get("rows", [])):  # cells the fast reader passed over
+            if any(
+                v is not None and (i >= len(rows) or j >= len(rows[i]) or rows[i][j] is None)
+                for j, v in enumerate(line)
+            ):
+                rows += [[] for _ in range(i + 1 - len(rows))]
+                rows[i] = [a if a is not None else b for a, b in zip_longest(rows[i], line)]
+        for r, c, v in errors:  # the value reader leaves failed formulas out, as if the cells had been empty
+            rows += [[] for _ in range(r - len(rows))]
+            rows[r - 1] += [None] * (c - len(rows[r - 1]))
+            rows[r - 1][c - 1] = v or "#N/A"
+        meta["error_cells"] = len(errors) or meta.get("errors_unplaced", 0)
         merged = [[*a, *b] for a, b in (sh.merged_cell_ranges or [])]
         meta["merged"] = [x for x in merged if x[1] != x[3] and x[0] < 50]
         out.append(Grid(m.name, "excel", rows, list(range(1, len(rows) + 1)), meta=meta))
-    return out
+    return _bounded(path, out)
+
+
+def _bounded(path: Path, sheets: list[Grid]) -> list[Grid]:
+    """A small workbook can point every cell at one huge text. Such a file is made to fill up the computer."""
+    size = sum(len(c) for g in sheets for r in g.rows or [] for c in r if c)
+    if size > max(EXPANDED, 200 * path.stat().st_size):
+        raise Unreadable(f"The workbook expands to {size / 1e9:,.1f} GB of text, which no real one does")
+    return sheets
 
 
 # ---- JSON ------------------------------------------------------------------
@@ -570,7 +702,7 @@ def read_duckdb(path: Path, ext: str) -> list[Grid]:
 
 READERS = {
     **dict.fromkeys(["csv", "tsv", "txt"], read_delimited),
-    **dict.fromkeys(["xlsx", "xlsm", "xls", "xlsb"], read_excel),
+    **dict.fromkeys(["xlsx", "xlsm", "xls", "xlsb", "xltx", "xltm", "xlt", "ods"], read_excel),
     **dict.fromkeys(["json", "jsonl", "ndjson"], read_json),
     "pdf": read_pdf,
     **dict.fromkeys(["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"], read_image),
@@ -605,6 +737,8 @@ def sniff_ext(path: Path, ext: str) -> str:
     if head.startswith(b"PK\x03\x04") and ext in ("xls", "csv", "txt", "xlsx"):
         return "xlsx"
     if head.startswith(b"\xd0\xcf\x11\xe0"):
+        return "xls"
+    if ext in ("xls", "xlt") and head[:2] in (b"\x09\x00", b"\x09\x02", b"\x09\x04"):  # Excel 2 to 4
         return "xls"
     if ext in ("xls", "xlsx", "csv") and head.lstrip().lower().startswith((b"<html", b"<!doctype", b"<table")):
         return "html"

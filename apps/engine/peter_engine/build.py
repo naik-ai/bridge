@@ -48,6 +48,7 @@ GATHERED = {  # note kinds that can occur once per name or file -> title when th
     "ocr_unsure": "Uncertain readings in {n} scanned files",
     "file": "{n} files were not loaded",
     "uneven_rows": "Some lines are too short in {n} files",
+    "formula_errors": "Failed formulas in {n} sheets",
     "uncached_formulas": "Formulas without saved results in {n} files",
     "beside_table": "Text beside a table in {n} places",
     "orphans": "{n} links have rows without a match",
@@ -277,6 +278,16 @@ class Builder:
                     f"{meta['uncached_formulas']} formulas have no stored value, so those cells are empty.",
                     "Open and save the workbook in Excel, then add it again.",
                     meta["uncached_formulas"],
+                )
+            if meta.get("error_cells"):
+                self.review(
+                    "formula_errors",
+                    g["id"],
+                    f"Failed formulas in {where}",
+                    f"{meta['error_cells']:,} cells show an error such as #REF! or #N/A instead of a value. In number and "
+                    "date columns they are empty and listed with the cells that could not be read.",
+                    "Correct the workbook if those values matter.",
+                    meta["error_cells"],
                 )
             if meta.get("undecodable_rows"):
                 self.review(
@@ -1243,9 +1254,30 @@ class Builder:
         n, *varied = self.con.execute(f"SELECT count(*), {distinct} FROM {q(ds)} WHERE _part='{a.id}'").fetchone()
         if sum(v > 1 for v in varied) < 3 or n != b.counts.get("record", 0):
             return False
-        side = lambda p: f"SELECT hash({cells}) h, count(*) n FROM {q(ds)} WHERE _part='{p.id}' GROUP BY 1"
+        printed, data = (a, b) if a.grid["kind"] in PRINTED else (b, a)
+        side = lambda p, w="true": (
+            f"SELECT hash({cells}) h, count(*) n, {', '.join(f'any_value({q(k)}) AS {q(k)}' for k in firm)} "
+            f"FROM {q(ds)} WHERE _part='{p.id}' AND {w} GROUP BY 1"
+        )
+        self.con.execute(
+            f"CREATE OR REPLACE TEMP TABLE unpaired AS SELECT x.h IS NOT NULL AS printed, "
+            f"coalesce(x.n, 0) - coalesce(y.n, 0) AS n, {', '.join(f'coalesce(x.{q(k)}, y.{q(k)}) AS {q(k)}' for k in firm)}, "
+            f"y.h IS NOT NULL AS data FROM ({side(printed)}) x FULL JOIN ({side(data)}) y USING (h) "
+            f"WHERE x.n IS DISTINCT FROM y.n"
+        )
+        # A few cells of the PDF may not have been readable. Everything else on those lines still has to agree.
+        nulls = ", ".join(f"count(*) FILTER (printed AND {q(k)} IS NULL)" for k in firm)
+        left, both, *empty = self.con.execute(
+            f"SELECT coalesce(sum(n) FILTER (n > 0), 0), count(*) FILTER (printed AND data), {nulls} FROM unpaired"
+        ).fetchone()
+        if not left and not both:
+            return not self.con.execute("SELECT 1 FROM unpaired LIMIT 1").fetchone()
+        sure = [k for k, e in zip(firm, empty) if not e]
+        if both or left > 0.01 * n or len(sure) < 2 or len(sure) == len(firm):
+            return False
+        cells = ", ".join(f"upper(regexp_replace({q(k)}::VARCHAR, '\\s', '', 'g'))" for k in sure)
         return not self.con.execute(
-            f"SELECT 1 FROM ({side(a)}) x FULL JOIN ({side(b)}) y USING (h) WHERE x.n IS DISTINCT FROM y.n LIMIT 1"
+            f"SELECT hash({cells}) FROM unpaired GROUP BY 1 HAVING sum(n) <> 0 LIMIT 1"
         ).fetchone()
 
     def _twins(self, ds: str, by: dict[str, Part], seen: set[str], rows: dict[str, int]) -> list[tuple[str, str, int]]:

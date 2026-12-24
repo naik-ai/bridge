@@ -6,7 +6,7 @@ const GROUPS: [string, string[] | 'now' | 'later' | 'undo', string?][] = [
   ['Needs your answer', 'now', 'Until these are answered, some values are missing or a file is held back.'],
   ['Can wait', 'later', 'The data is complete and usable either way. An answer makes it tidier.'],
   ['Settled on evidence', 'undo', 'Nothing to do. Undo any that are wrong.'],
-  ['Files and layout', ['file', 'sheet_error', 'uncached_formulas', 'encoding', 'pdf_pages', 'no_header', 'mapping_conflict', 'type_conflict', 'beside_table', 'web_page', 'output', 'uneven_rows', 'copies']],
+  ['Files and layout', ['file', 'sheet_error', 'uncached_formulas', 'formula_errors', 'encoding', 'pdf_pages', 'no_header', 'mapping_conflict', 'type_conflict', 'beside_table', 'web_page', 'output', 'uneven_rows', 'copies']],
   ['Data quality', []],
 ];
 

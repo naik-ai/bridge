@@ -1121,3 +1121,50 @@ def test_scan_lying_on_its_side(tmp_path):
     (g,) = readers.read_image(tmp_path / "a.png", "png")
     assert [r for r in g.rows if r[1] and r[1].isdigit()] == want
     assert g.meta["turned"][1] % 360 == pytest.approx(270, abs=0.5) and g.meta["ocr_mean"] > 0.9
+
+
+def test_dos_pound_sign(tmp_path):
+    from peter_engine import readers
+
+    rows = ["Directorate,Supplier Name,Payment Date,\x9c"] + [
+        f"Roads,Firm {i},{i:02}/03/2020,{i}.50" for i in range(1, 25)
+    ]
+    (tmp_path / "dos.csv").write_bytes("\r\n".join(rows).encode("latin-1"))
+    assert readers.detect_encoding(tmp_path / "dos.csv") == "cp850"
+    (tmp_path / "french.csv").write_bytes("Fournisseur,Montant\r\nS\x9cur Anne,5".encode("latin-1"))
+    assert readers.detect_encoding(tmp_path / "french.csv") == "cp1252"
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "dos.csv")
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT sum(amount) FROM supplier_payments").fetchone()[0] == Decimal("312.00")
+
+
+def test_failed_formulas_and_old_workbooks(tmp_path):
+    """#REF! is reported as a cell that could not be read, and does not turn a column of numbers into text."""
+    import zipfile
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.active.append(["Item", "Total"])
+    for i in range(30):
+        wb.active.append([f"Item {i}", i * 1.5 if i != 7 else 0])
+    wb.save(tmp_path / "a.xlsx")
+    with zipfile.ZipFile(tmp_path / "a.xlsx") as z, zipfile.ZipFile(tmp_path / "failed.xlsx", "w") as out:
+        for n in z.namelist():
+            data = z.read(n)
+            if n.endswith("sheet1.xml"):
+                changed = data.replace(b'<c r="B9" t="n"><v>0</v></c>', b'<c r="B9" t="e"><f>X1</f><v>#REF!</v></c>')
+                assert changed != data
+                data = changed
+            out.writestr(n, data)
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "failed.xlsx")
+    build.update(ws)
+    con = query.connect(ws)
+    ((name,),) = con.execute("SELECT DISTINCT dataset FROM _meta.parts WHERE dataset IS NOT NULL").fetchall()
+    n, empty, total = con.execute(f'SELECT count(*), count(*) - count(total), sum(total) FROM "{name}"').fetchone()
+    assert (n, empty, float(total)) == (30, 1, sum(i * 1.5 for i in range(30) if i != 7))
+    assert con.execute("SELECT count(*) FROM _meta.cell_issues WHERE raw='#REF!'").fetchone()[0] == 1
+    assert [r for r in query.reviews(ws) if r["kind"] == "formula_errors"]
