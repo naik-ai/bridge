@@ -117,6 +117,9 @@ def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: Non
     return dict(done)
 
 
+LOOKALIKE = "'\u2010\u2011\u2012\u2013\u2014\u2212\u2018\u2019\u201c\u201d\u00a0', '------''''\"\" '"
+
+
 def _folder(p: Part) -> str:
     return Path(p.source["path"].split("!")[0]).parent.name
 
@@ -680,7 +683,10 @@ class Builder:
                         i = p.keys.index(k)
                         e = cast_sql(f"c{p.region.cols[i]}", p.kinds[i], t)
                         exprs.append(f"{e} AS {q(k)}")
-                        vals.append(f"coalesce(c{p.region.cols[i]}, '')")
+                        # Compared by value: a PDF and a CSV of one list differ in dashes, quotes and number style.
+                        raw = f"c{p.region.cols[i]}"
+                        same = f"translate({e}, {LOOKALIKE})" if t == "VARCHAR" else f"({e})::VARCHAR"
+                        vals.append(f"coalesce({same}, {raw}, '')")
                     elif k == "source_folder" and ds in self.folders:
                         exprs.append(f"'{readers.sql_str(_folder(p))}' AS source_folder")
                     else:

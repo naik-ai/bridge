@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import duckdb
@@ -665,3 +666,19 @@ def test_spelling_and_excel_rounding(tmp_path):
     assert sorted(cols) == [("amount", "DECIMAL(24,4)"), ("department_sub", "VARCHAR")]
     asked = [t for (t,) in con.execute("SELECT title FROM _meta.reviews WHERE kind='equivalent'").fetchall()]
     assert "Same meaning? supplier_code and supplierr_code" in asked
+
+
+def test_same_list_in_two_formats_is_not_counted_twice(tmp_path):
+    rows = [(f"Firm {i} - North Ltd", f"{i + 12}/01/2025", f"{i},100.50") for i in range(1, 9)]
+    csv = "Supplier,Department,Payment Date,Amount\n" + "".join(f'{a},Roads,{d},"{m}"\n' for a, d, m in rows)
+    wb = Workbook()
+    wb.active.append(["Supplier", "Department", "Payment Date", "Amount"])
+    for a, d, m in rows:  # same payments, other dash, real dates and plain numbers
+        day, month, year = map(int, d.split("/"))
+        wb.active.append([a.replace("-", "\u2010"), "Roads", datetime(year, month, day), float(m.replace(",", ""))])
+    (tmp_path / "in").mkdir()
+    wb.save(tmp_path / "in" / "jan.xlsx")
+    _, con = quick(tmp_path, {"jan.csv": csv})
+    assert con.execute("SELECT count(*), sum(amount)::DOUBLE FROM supplier_payments").fetchone() == (8, 36804.0)
+    assert con.execute("SELECT count(*) FROM _meta.held_rows").fetchone() == (8,)
+    assert con.execute("SELECT count(*) FROM _meta.reviews WHERE kind='overlap'").fetchone() == (1,)
