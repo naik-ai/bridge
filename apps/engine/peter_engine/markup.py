@@ -168,6 +168,30 @@ def _safe_xml(data: bytes) -> ET.Element:
         raise Unreadable(f"Invalid XML: {e}") from e
 
 
+# Signs that Word takes from the fonts Symbol and Wingdings, where a tick may be all that a cell says.
+SIGNS = {0xA3: "≤", 0xB0: "°", 0xB1: "±", 0xB2: "″", 0xB3: "≥", 0xB4: "×", 0xB7: "•", 0xB9: "≠", 0xBB: "≈", 0xD6: "√",
+         0x61: "α", 0x62: "β", 0x6D: "µ", 0xFC: "✓", 0xFB: "✗", 0xFE: "☑", 0xFD: "☒", 0xA8: "☐", 0x6F: "☐", 0xA7: "▪"}  # fmt: skip
+
+
+def symbol(code: int) -> str:
+    return SIGNS.get(code & 0xFF, "\N{REPLACEMENT CHARACTER}")
+
+
+def signs(s: str) -> str:
+    """The same fonts again, where their signs were typed as private characters."""
+    return re.sub("[\uf020-\uf0ff]", lambda m: symbol(ord(m[0])), s)
+
+
+def _said(e: ET.Element) -> str:
+    """The text of a paragraph. What a tracked change deleted is kept under another name in the file, and left out."""
+    out = []
+    for t in e.iter():
+        if t.tag not in (f"{W}t", f"{W}sym"):
+            continue
+        out.append(symbol(int(t.get(f"{W}char", "0"), 16)) if t.tag == f"{W}sym" else t.text or "")
+    return signs("".join(out))
+
+
 def read_docx(path: Path, ext: str) -> list[Grid]:
     try:
         with zipfile.ZipFile(path) as z:
@@ -184,7 +208,7 @@ def read_docx(path: Path, ext: str) -> list[Grid]:
         for r, tr in enumerate(tbl.findall(f"{W}tr")):
             line: list[str] = []
             for tc in tr.findall(f"{W}tc"):
-                v = " ".join("".join(t.text or "" for t in p.iter(f"{W}t")) for p in tc.iter(f"{W}p"))
+                v = " ".join(_said(p) for p in tc.iter(f"{W}p"))
                 span = tc.find(f"{W}tcPr/{W}gridSpan")
                 n = int(span.get(f"{W}val", "1")) if span is not None else 1
                 vm = tc.find(f"{W}tcPr/{W}vMerge")

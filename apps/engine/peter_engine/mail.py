@@ -12,7 +12,8 @@ from pathlib import Path
 
 def parts(f: Path, ext: str) -> Iterator[tuple[str, bytes]]:
     if ext == "msg":
-        yield from _outlook(f)
+        for i, (name, data) in enumerate(_outlook(f), 1):  # names in a damaged file may be anything
+            yield "".join(c for c in name if c.isprintable()).strip() or f"attachment {i}", data
     elif ext == "mbox":
         box = mailbox.mbox(f, create=False)
         try:
@@ -47,17 +48,28 @@ def _outlook(f: Path) -> Iterator[tuple[str, bytes]]:
     import olefile
 
     with olefile.OleFileIO(f) as o:
-        for folder in sorted({d[0] for d in o.listdir() if d[0].startswith("__attach_version1.0_")}):
-            read = lambda tag, folder=folder: (
-                o.openstream([folder, tag]).read() if o.exists(f"{folder}/{tag}") else None
-            )
-            data = read("__substg1.0_37010102")
-            if data is None:
-                continue
-            for tag, enc in (("3707001F", "utf-16-le"), ("3704001F", "utf-16-le"), ("3707001E", "cp1252")):
-                if raw := read(f"__substg1.0_{tag}"):
-                    name = raw.decode(enc, "replace").strip("\0")
-                    break
-            else:
-                name = folder.rsplit("#", 1)[-1]
-            yield name.replace("/", "_"), data
+        yield from _message(o, [])
+
+
+def _message(o, inside: list[str]) -> Iterator[tuple[str, bytes]]:
+    deep = len(inside)
+    at = lambda *tag: o.openstream([*inside, *tag]).read() if o.exists("/".join([*inside, *tag])) else None
+    page = at("__substg1.0_10130102") or (at("__substg1.0_1013001F") or b"").decode("utf-16-le", "replace").encode()
+    if b"<table" in page.lower():
+        yield "message.html", page
+    here = {d[deep] for d in o.listdir() if d[:deep] == inside and len(d) > deep}
+    for folder in sorted(n for n in here if n.startswith("__attach_version1.0_")):
+        read = lambda tag, folder=folder: at(folder, tag)
+        data = read("__substg1.0_37010102")
+        if data is None:  # a message attached to this one
+            if deep < 10:
+                for name, data in _message(o, [*inside, folder, "__substg1.0_3701000D"]):
+                    yield f"message in it {folder[-1]}_{name}", data
+            continue
+        for tag, enc in (("3707001F", "utf-16-le"), ("3704001F", "utf-16-le"), ("3707001E", "cp1252")):
+            if raw := read(f"__substg1.0_{tag}"):
+                name = raw.decode(enc, "replace").strip("\0")
+                break
+        else:
+            name = folder.rsplit("#", 1)[-1]
+        yield name.replace("/", "_"), data

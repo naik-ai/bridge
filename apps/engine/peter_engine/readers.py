@@ -300,9 +300,12 @@ def _other_excel(path: Path) -> dict[str, dict]:
         with zipfile.ZipFile(path) as z:
             if sum(i.file_size for i in z.infolist()) > UNPACKED:
                 raise ValueError("too large for the second reader")
-        with warnings.catch_warnings():
+        with (
+            warnings.catch_warnings(),
+            path.open("rb") as f,
+        ):  # by name it refuses stored files, which have no extension
             warnings.simplefilter("ignore")
-            wb = openpyxl.load_workbook(path, data_only=True)
+            wb = openpyxl.load_workbook(f, data_only=True)
         for s in wb.worksheets:
             rows = [[text(v) for v in r] for r in s.iter_rows(min_row=1, min_col=1, values_only=True)]
             out[s.title] = {"rows": rows, "errors": [], "visible": s.sheet_state == "visible"}
@@ -345,12 +348,14 @@ def read_excel(path: Path, ext: str) -> list[Grid]:
         wb = CalamineWorkbook.from_path(str(path))
     except (CalamineError, OSError, ValueError) as e:
         if "password" in str(e):
-            raise Unreadable("The workbook is protected by a password") from e
+            raise Unreadable(LOCKED) from e
         try:
             return _bounded(path, whole(_other_excel(path)))
         except Unreadable:
             raise
-        except Exception:  # neither reader can open it; the first one's reason is shown
+        except Exception as other:  # neither reader can open it; the first one's reason is shown
+            if "encrypted" in str(other):
+                raise Unreadable(LOCKED) from e
             raise Unreadable(f"Workbook could not be opened: {e}") from e
     second: dict[str, dict] | None = None
     if not _zipped(path):  # the old binary format, where only the second reader reports failed formulas
@@ -403,7 +408,17 @@ def read_excel(path: Path, ext: str) -> list[Grid]:
         merged = [[*a, *b] for a, b in (sh.merged_cell_ranges or [])]
         meta["merged"] = [x for x in merged if x[1] != x[3] and x[0] < 50]
         out.append(Grid(m.name, "excel", rows, list(range(1, len(rows) + 1)), meta=meta))
+    if second is None and not any(c for g in out for r in g.rows or [] for c in r):
+        try:  # nothing at all: some writers number cells in ways that the fast reader passes over
+            return _bounded(path, whole(_other_excel(path)))
+        except Unreadable:
+            raise
+        except Exception:
+            pass
     return _bounded(path, out)
+
+
+LOCKED = "The file is protected by a password"
 
 
 def _bounded(path: Path, sheets: list[Grid]) -> list[Grid]:
@@ -862,6 +877,23 @@ def sql_str(p: Any) -> str:
     return str(p).replace("'", "''")
 
 
+def _old_office(path: Path) -> str:
+    """Excel, Word, PowerPoint and Outlook once shared one container. What is in it tells them apart."""
+    import olefile
+
+    try:
+        with olefile.OleFileIO(path) as o:
+            held = {d[0].lower() for d in o.listdir()}
+    except Exception:  # olefile raises several types on damaged files
+        return "xls"
+    if "encryptedpackage" in held:
+        raise Unreadable(LOCKED)
+    for name, ext in (("workbook", "xls"), ("book", "xls"), ("worddocument", "doc"), ("powerpoint document", "ppt")):
+        if name in held:
+            return ext
+    return "msg" if "__properties_version1.0" in held else "xls"
+
+
 def sniff_ext(path: Path, ext: str) -> str:
     """Files are often mislabelled: an .xls that is really CSV, HTML or XLSX."""
     with path.open("rb") as f:
@@ -875,7 +907,7 @@ def sniff_ext(path: Path, ext: str) -> str:
     if head.startswith(b"PK\x03\x04") and ext in ("xls", "csv", "txt", "xlsx"):
         return "xlsx"
     if head.startswith(b"\xd0\xcf\x11\xe0"):
-        return "xls"
+        return _old_office(path)
     if ext in ("xls", "xlt") and head[:2] in (b"\x09\x00", b"\x09\x02", b"\x09\x04"):  # Excel 2 to 4
         return "xls"
     if ext in ("xls", "xlsx", "csv") and head.lstrip().lower().startswith((b"<html", b"<!doctype", b"<table")):
@@ -1002,6 +1034,10 @@ def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
 
 def read(path: Path, ext: str, label: str = "", recipes: list[dict] | None = None) -> Iterable[Grid]:
     ext = sniff_ext(path, ext)
+    if ext == "doc":
+        from . import olddoc
+
+        return olddoc.read_doc(path, ext)
     if ext in ("html", "htm"):
         from . import markup
 

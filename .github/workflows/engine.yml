@@ -45,9 +45,11 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
       - run: pip install -e "apps/engine[dev]"
-      - run: pytest -q tests -k "postgres or mysql or database"
+      - run: sudo apt-get update -q && sudo apt-get install -y -q dovecot-imapd && sudo systemctl stop dovecot && sudo sh apps/engine/tests/mail/start.sh /var/lib/peter-mail
+      - run: pytest -q tests -k "postgres or mysql or database or mailbox"
         working-directory: apps/engine
         env:
+          PETER_TEST_MAIL: /var/lib/peter-mail/cert.pem
           PETER_TEST_PG: postgresql://postgres@127.0.0.1:5432/postgres
           PETER_TEST_MYSQL: mysql://root:only-for-this-test@127.0.0.1:3306/peter
 

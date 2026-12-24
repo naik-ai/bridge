@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
 import sys
 import zipfile
 from datetime import date, datetime
@@ -1735,4 +1737,50 @@ def test_a_column_for_every_supplier_can_be_stood_up(tmp_path):
     assert traced["file"].endswith("2022.csv")
     assert [(v["source_column"], v["source_value"]) for v in traced["values"] if v["column"] == "value"] == [
         ("Larch LLP", "36.5")
+    ]
+
+
+def test_old_word_documents_and_protected_files(tmp_path):
+    """The .doc holds a deletion that is still tracked, cells merged down and across, and ticks from a symbol font."""
+    data = Path(__file__).parent / "data" / "costs.doc"
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(data)
+    shutil.copy(data, tmp_path / "misnamed.xls")
+    (tmp_path / "damaged.doc").write_bytes(data.read_bytes()[:5000])
+    ws.add_path(tmp_path / "misnamed.xls")
+    ws.add_path(tmp_path / "damaged.doc")
+    build.update(ws)
+    con = query.connect(ws)
+    (t,) = [t["name"] for t in query.tables(con)]
+    assert con.execute(f"SELECT depot, item, cost::DOUBLE, checked FROM {t} ORDER BY _row").fetchall() == [
+        ("Leeds", "Fuel", 30000, "✓"),
+        ("Leeds", "Tyres", 512.5, None),
+        ("York", "Fuel", 9800, "✓"),
+        ("Hull", "Closed all year", None, None),
+    ]
+    status = {s["path"]: (s["status"], s["reason"]) for s in ws.rows("SELECT path, status, reason FROM sources")}
+    assert status["misnamed.xls"][0] == "duplicate" and status["damaged.doc"][0] == "failed"
+
+
+def test_messages_inside_outlook_messages():
+    from peter_engine import mail
+
+    wide = lambda s: s.encode("utf-16-le")
+    held = {
+        ("__attach_version1.0_#00000000", "__substg1.0_37010102"): b"a,b\n1,2\n",
+        ("__attach_version1.0_#00000000", "__substg1.0_3707001F"): wide("one.csv"),
+        ("__attach_version1.0_#00000001", "__substg1.0_3701000D", "__substg1.0_1013001F"): wide("<table></table>"),
+        ("__attach_version1.0_#00000001", "__substg1.0_3701000D", "__attach_version1.0_#00000000", "__substg1.0_37010102"): b"x",
+        ("__attach_version1.0_#00000001", "__substg1.0_3701000D", "__attach_version1.0_#00000000", "__substg1.0_3704001F"): wide("two.csv"),
+    }  # fmt: skip
+
+    class Held:
+        listdir = staticmethod(lambda: [list(k) for k in held])
+        exists = staticmethod(lambda path: tuple(path.split("/")) in held)
+        openstream = staticmethod(lambda path: io.BytesIO(held[tuple(path)]))
+
+    assert list(mail._message(Held, [])) == [
+        ("one.csv", b"a,b\n1,2\n"),
+        ("message in it 1_message.html", b"<table></table>"),
+        ("message in it 1_two.csv", b"x"),
     ]

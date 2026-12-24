@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from functools import cache
 
 # concept -> (required type or None, role, names). Net, gross and VAT stay separate on purpose, as do
 # payment, invoice and transaction dates: similar names are not proof that columns are equivalent.
@@ -363,6 +364,7 @@ PERIOD = re.compile(
 )
 
 
+@cache
 def dated(key: str) -> bool:
     """A column for one stretch of time, such as apr_2014 or n_2012_13. Next year's file has others in its place."""
     return bool(PERIOD.fullmatch(key) and re.search(r"\d\d", key))
@@ -377,6 +379,7 @@ WRAPPER = frozenset(
 COMPANY = re.compile(r"\b(ltd|limited|plc|llp|inc|gmbh|corp|pty)\b\.?", re.I)
 
 
+@cache
 def telling(key: str) -> bool:
     """Whether a heading says something about what is recorded. x, v3, year and a missing heading are in any table."""
     return key not in ANYWHERE | WRAPPER and not re.fullmatch(

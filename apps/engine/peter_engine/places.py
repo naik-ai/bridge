@@ -10,6 +10,7 @@ from __future__ import annotations
 import email.utils
 import json
 import os
+import re
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -359,13 +360,20 @@ def _microsoft(spec: dict, secret: str) -> Iterator[Item]:
 
 
 # ---- mail ------------------------------------------------------------------
+# Some mail programs send a spreadsheet as inline content with a name, as they do a logo in a signature.
+ATTACHED = re.compile(rb'"attachment"|"[^"]*\.(csv|tsv|xls[xmb]?|ods|json|xml|pdf|docx|zip|gz|parquet|txt)"', re.I)
+
+
 def _mail(spec: dict, secret: str) -> Iterator[Item]:
     """Messages with attachments in one mailbox folder, opened read-only so nothing is marked as seen."""
     import imaplib
+    import ssl
 
     password = secret or os.environ.get("PETER_MAIL_PASSWORD", "")
+    # imaplib does not check who the server is unless it is told to, and the password goes to that server.
+    more = {} if spec.get("plain") else {"ssl_context": ssl.create_default_context()}
     kind = imaplib.IMAP4 if spec.get("plain") else imaplib.IMAP4_SSL
-    with kind(spec["host"], int(spec.get("port") or (143 if spec.get("plain") else 993)), timeout=30) as m:
+    with kind(spec["host"], int(spec.get("port") or (143 if spec.get("plain") else 993)), timeout=30, **more) as m:
         m.login(spec["user"], password)
         folder = spec.get("folder") or "INBOX"
         if m.select('"' + folder.replace('"', "") + '"', readonly=True)[0] != "OK":
@@ -374,7 +382,7 @@ def _mail(spec: dict, secret: str) -> Iterator[Item]:
         for uid in (got[0] or b"").decode().split():
             _, head = m.uid("fetch", uid, "(BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE)])")
             raw = b" ".join(p if isinstance(p, bytes) else b" ".join(p) for p in head if p)
-            if b"attachment" not in raw.lower():
+            if not ATTACHED.search(raw):
                 continue
             said = raw.partition(b"Date:")[2].split(b"\r\n")[0].decode("ascii", "replace").strip()
             try:

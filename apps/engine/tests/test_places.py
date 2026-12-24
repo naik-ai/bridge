@@ -284,3 +284,52 @@ def test_cloud_drives(tmp_path, cloud):
     assert {s["path"] for s in ws.rows("SELECT path FROM sources")} == {
         "Drive/2026/jan.csv", "Drive/Plan.xlsx", "Library/2026/jan.csv",
     }  # fmt: skip
+
+
+@pytest.mark.skipif("PETER_TEST_MAIL" not in os.environ, reason="needs the mail server that tests/mail/start.sh starts")
+def test_mailbox(tmp_path, monkeypatch):
+    import imaplib
+    import ssl
+    from email.message import EmailMessage
+
+    cert, secret = os.environ["PETER_TEST_MAIL"], "only-for-this-test"
+    trusted = ssl.create_default_context(cafile=cert)
+
+    def send(subject: str, day: int, name: str = "", body: str = "", inline: bool = False) -> None:
+        m = EmailMessage()
+        m["Subject"], m["From"], m["To"] = subject, "a@example.org", "b@example.org"
+        m["Date"] = f"Mon, {day:02} Jan 2024 10:00:00 +0000"
+        m.set_content("Please see the attachment.")
+        if name:
+            m.add_attachment(body, filename=name, disposition="inline" if inline else "attachment")
+        with imaplib.IMAP4_SSL("localhost", 10993, ssl_context=trusted) as box:
+            box.login("reader", secret)
+            box.append("INBOX", None, None, m.as_bytes())
+
+    with imaplib.IMAP4_SSL("localhost", 10993, ssl_context=trusted) as box:
+        box.login("reader", secret)
+        if int(box.select("INBOX")[1][0]):  # left by an earlier run
+            box.store("1:*", "+FLAGS", "\\Deleted")
+            box.expunge()
+    send("January sales", 1, "sales.csv", "shop,amount\nLeeds,10\nYork,20\n")
+    send("Only words", 2)
+    send("From a phone", 3, "more.csv", "shop,amount\nHull,30\nRipon,40\n", inline=True)
+    ws = Workspace(tmp_path / "ws")
+    places.add(ws, "post", "mail", {"host": "localhost", "port": 10993, "user": "reader"})
+    with pytest.raises(ValueError, match="(?i)certificate"):  # nobody vouches for this server, so no password is sent
+        places.sync(ws, "post", secret)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+    with pytest.raises(ValueError, match="(?i)auth"):
+        places.sync(ws, "post", "wrong")
+    assert places.sync(ws, "post", secret)["new"] == 2
+    build.update(ws)
+    with query.connect(ws) as con:
+        (table,) = [t["name"] for t in query.tables(con)]
+        assert con.execute(f"SELECT sum(amount) FROM {table}").fetchone()[0] == 100
+    send("February sales", 5, "sales feb.csv", "shop,amount\nLeeds,50\nYork,60\n")
+    again = places.sync(ws, "post", secret)
+    assert (again["new"], again["unchanged"]) == (1, 2)
+    with imaplib.IMAP4_SSL("localhost", 10993, ssl_context=trusted) as box:
+        box.login("reader", secret)
+        box.select("INBOX", readonly=True)
+        assert len(box.search(None, "UNSEEN")[1][0].split()) == 4  # reading a mailbox leaves it as it was
