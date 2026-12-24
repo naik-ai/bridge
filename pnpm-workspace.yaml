@@ -1,3 +1,4 @@
 packages:
   - 'apps/*'
+  - '!apps/studio' # own lockfile, so it installs independently of apps/web
   - 'packages/*'
