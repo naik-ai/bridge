@@ -30,13 +30,13 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 2 | External APIs | Partial | JSON at a web address. No sign-in, paging by link only |
 | 2 | Nothing silently discarded | Verified | A build fails unless every non-empty row is a record, held back or set aside with a reason |
 | 3 | File kinds, periods, identifiers, repeated structure, duplicates, outliers, unsupported content | Tested | Shown in Sources, Review and the pipeline |
-| 3 | Potentially sensitive information | Missing | |
-| 4 | Group files that hold the same thing; keep unrelated ones apart | Tested | 1,383 real CSV files from many fields after tuning; the first unaided run is in STATUS |
+| 3 | Potentially sensitive information | Tested | Pointed out by table and column. Card and identity numbers are hidden from the assistant. `test_personal_information_is_pointed_out_and_kept_from_the_assistant` |
+| 4 | Group files that hold the same thing; keep unrelated ones apart | Tested | On 400 files from 105 unseen datasets one table held files of two datasets (primary and secondary school preferences). Files wrongly kept apart are not counted |
 | 4 | Headings in other languages | Missing | Kept under their own names, never matched to each other |
 | 5 | Several tables to a sheet, tables anywhere, header rows, merged cells, repeated headers, hidden parts, totals, notes, damaged files | Verified | 784 workbooks from the Apache POI and other test sets, 1,203,565 of 1,203,569 cells |
 | 5 | Formula results, errors, unsaved formulas | Tested | Values kept, formulas reported. The formula's text is not kept |
-| 5 | Cell comments | Missing | |
-| 5 | Transposed and cross-tab tables | Partial | Loaded as they stand. Not turned into records |
+| 5 | Cell comments | Verified | 189 of 189 in 322 workbooks agree with another reader |
+| 5 | Transposed and cross-tab tables | Partial | A column for every month becomes rows on request (`test_a_column_for_every_month_can_be_stood_up`). Transposed tables are loaded as they stand |
 | 5 | Mixed currencies and units | Partial | The currency sign is removed from the number and stays in the original cell. Units are not converted |
 | 5 | Never run macros | Tested | Files are parsed, never opened in an office program |
 | 6 | Tables in digital, borderless, scanned, photographed, rotated and multi-page documents | Verified | Section 9 of phase 2 |
@@ -76,16 +76,17 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 28 | Thousands of files, millions of records | Tested | Phase 2 §21 |
 | 29 | Sign-in, roles, isolation, audit, retention, deletion | Tested | `test_shared.py` |
 | 29 | Hostile files and instructions inside documents | Tested | The assistant can only propose; the bombs and names in the tests are refused |
-| 29 | Encryption at rest, backup and restore | Missing | Relies on the disk's own encryption |
+| 29 | Backup and restore | Tested | `test_backup_and_restore` |
+| 29 | Encryption at rest | Missing | Relies on the disk's own encryption |
 | 30 | Whole lifecycle works for each feature | Partial | Follows from the lines above |
-| 31, 32 | Records and reports | Partial | This file and STATUS. A user guide is missing |
+| 31, 32 | Records and reports | Partial | This file, STATUS and the user guide. The final report is missing |
 
 ## Phase 2
 
 | § | Requirement | State | Evidence, or what is not there |
 |---|---|---|---|
 | 1 | This document | Done | |
-| 2 | At least 90% fewer questions | Tested | 985 to 9 on the first council set |
+| 2 | At least 90% fewer questions | Verified | 985 to 9 on the first council set. On 484 unseen files: 4 urgent, 22 that can wait |
 | 2 | No repeated question after a decision | Tested | `test_number_columns_are_one_question_and_stay_answered` |
 | 2 | Entity precision of at least 99.5% | Verified | 99.53% and 99.71%. Without looking up differences in the register: 99.09% and 99.04% |
 | 3 | Tell urgent uncertainty from uncertainty that can wait | Tested | Questions are marked now, later or for undo |
@@ -104,10 +105,10 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 15 | Pages drawn by scripts in a browser | Missing | Reported, not read |
 | 16 | Every export opened again and compared | Tested | Also done on every export the user makes |
 | 17 | Ten fields of work | Tested | See STATUS |
-| 18 | Every screen looked at with large data | Partial | Not with hundreds of columns |
+| 18 | Every screen looked at with large data | Partial | Looked at with 816 files and 601 tables, on desktop and phone sizes. The pipeline draws the 12 largest and finds the rest. Not with hundreds of columns |
 | 19 | Accounts, organisations, roles, invitations, assignments, retention | Tested | Also driven in a browser |
 | 20 | Installers | Tested | Mac (Apple, Intel) and Windows built, installed and run in CI. On Windows for ARM the x64 one runs. Blocked: signing certificates |
 | 21 | 10,000 files, 25 million records | Tested | 100 million not tried |
-| 22 | The final folder challenge | Missing | |
+| 22 | The final folder challenge | Partial | Two draws of unseen files, 909 in all, no row lost, loaded into PostgreSQL. Second draw, first run: 4 urgent questions for 484 files. No answer key for its tables and links; the assistant's part needs a key |
 | 23 | Reviewable work, one record | Done | Pull request 2 |
 | 24 | Final report | Missing | |

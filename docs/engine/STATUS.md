@@ -3,6 +3,7 @@
 Turns a folder of messy files into a linked database that can be traced back to source cells. The engine is in
 `apps/engine`, the app in `apps/studio` and the installers in `apps/desktop`. It is separate from the cloud dashboard code in
 `apps/api` and `apps/web`. What was asked for and what proves it: [REQUIREMENTS.md](REQUIREMENTS.md).
+For the people who use it: [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Run it
 
@@ -12,6 +13,7 @@ cd ../engine && uv venv && uv pip install -e ".[dev]"
 uv run peter serve                         # one person: http://localhost:8765
 uv run peter organisation HOME NAME EMAIL  # several people: prints a link for the owner
 uv run peter share HOME
+uv run peter backup HOME COPY.zip           # and: peter restore COPY.zip HOME
 uv run pytest                              # set PETER_TEST_PG and PETER_TEST_MYSQL to include real servers
 ```
 
@@ -27,6 +29,41 @@ results that the assistant reads are sent to whichever is used.
 - Weak evidence produces a question, not a change.
 - The assistant can propose decisions. Only a person can approve them.
 
+## The folder challenge
+
+Phase 2, section 22: a folder of unrelated files and no instructions. The files are Data Mill North's (councils, health,
+transport, schools, maps, fire service, in CSV, Excel, JSON, XML, PDF, Word and zips), taken in an order fixed by a hash
+before anyone looked at them: [folder-test-files.csv](folder-test-files.csv). The engine was changed after the first draw.
+The second draw holds other datasets, and its first run is the fair one.
+
+| | First draw, first run | First draw, now | Second draw, first run | Second draw, now |
+|---|---|---|---|---|
+| Files as downloaded / datasets | 509 / 154 | | 400 / 105 | |
+| Files after unpacking | 816 | 816 | 484 | 484 |
+| Source rows without an account | 0 | 0 | 0 | 0 |
+| Records loaded | 3,716,708 | 3,785,878 | 1,454,278 | 1,454,188 |
+| Tables | 574 | 601 | 263 | 254 |
+| Questions that decide a result (urgent) | 19 | 9 | 4 | 4 |
+| Questions that can wait | 107 | 33 | 22 | 23 |
+| Urgent questions per 1,000 files | 23 | 11 | 8 | 8 |
+| CSV cells that differ from the source | not measured | 0 | 0 | 0 |
+| CSV cells set aside beside their own table | not measured | 0 | 414,611 | 685 |
+| Time, peak memory | 225 s, 1.6 GB | 233 s, 1.8 GB | 109 s, 1.0 GB | not kept |
+
+What the first runs got wrong:
+
+- First draw: area codes such as E01010569 were read as numbers and 3,547 cells left empty. Lists of different places
+  (salt bins, museums, caravan parks) shared a table because each has an address and a grid reference.
+- Second draw: columns that are empty for the first rows of a long file were left beside the table (8 air sensors). An empty
+  column cut two tables in half, so numbers lost the names they belong to. Four links joined months or nameless columns.
+
+Loaded into PostgreSQL, the second draw gives 256 tables, each with a primary key, in 12 s. Links it found by itself include
+penalty charge numbers, school numbers and traffic signal references. No answer key exists for these files, so the share of
+correct tables and links is not known. Known to fall short: seven yearly lists of school agency spending have a column for
+each supplier and stay seven tables, and stations named only in a heading each get a table of their own.
+
+Not loaded, each with its reason: the outlines of maps (their attributes are), documents and PDFs without a table, .doc files.
+
 ## Reading: every cell against another reader
 
 `python evals/cells.py FOLDER` reads each CSV with Python's own csv module and compares every cell with the database.
@@ -36,8 +73,10 @@ results that the assistant reads are sent to whichever is used.
 | pydataset: 758 datasets from many fields | 724 CSV | 12,293,132 | 0 |
 | 9 packages (statsmodels, libpysal, bokeh, vega and others) | 362 CSV | 11,248,484 | 0 |
 | 14 packages (wooldridge, ISLP, faraway, linearmodels and others) | 297 CSV | 10,884,905 | 0 |
+| Folder challenge, first draw | 427 CSV | 19,338,500 | 0 |
+| Folder challenge, second draw | 262 CSV | 9,748,555 | 0 |
 
-Cells that hold text in a column of numbers are listed as unreadable and count as neither: 90, 19 and 0.
+Cells that hold text in a column of numbers are listed as unreadable and count as neither: 90, 19, 0, 1,292 and 5,107 (4,767 of the last are #VALUE! in the source).
 "Different" is after fixing what the first runs showed, so these files no longer count as unseen. The first runs found:
 
 | Data, first run | Found |
@@ -47,7 +86,7 @@ Cells that hold text in a column of numbers are listed as unreadable and count a
 | 14 packages | 3 values wrong (the calling codes "76,77" read as 76.77). Dots that mean "missing" listed as unreadable (1,355). 65 rows of a one-column list left out. Prices of two indexes in one table with nothing to say which is which |
 
 Workbooks: 1,203,565 of 1,203,569 cells in 784 files (`evals/workbooks.py`). dBase: 24,761 of 24,761 cells in 33 files.
-Documents (`evals/documents.py`): all ruled, borderless and photographed tables, 22 of 23 scans.
+Cell comments: 189 of 189 in 322 workbooks. Documents (`evals/documents.py`): all ruled, borderless and photographed tables, 22 of 23 scans.
 
 ## Understanding
 
@@ -94,6 +133,7 @@ None of it is in this repository.
 | Contracts Finder, one month | data.open-contracting.org | Open Government Licence |
 | Test workbooks | Public test sets of Apache POI and others | Apache 2.0 and as published |
 | Datasets inside Python and npm packages, fetched 24 December 2026 | PyPI, npm | That of each package |
+| 909 files of 259 datasets | [folder-test-files.csv](folder-test-files.csv), Data Mill North | Open Government Licence 3.0 |
 | TPC-H, TPC-DS | Generated by DuckDB | Generated |
 
 Councils that refuse automated downloads, or disallow them in robots.txt, were left out.
@@ -113,6 +153,6 @@ No real accounting ledgers, invoices, manufacturing or human resources files wer
 
 ## Next
 
-1. Sensitive information, cell comments, crossed and transposed tables, backup and restore.
-2. The final folder challenge on data nobody here has looked at.
-3. User guide, then the final report.
+1. Tables with a column for each supplier or station, transposed tables, map outlines and .doc files.
+2. An answer key for tables and links on unseen data, and measures for file classification and for learning over months.
+3. The final report.

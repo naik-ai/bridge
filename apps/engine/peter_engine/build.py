@@ -1249,7 +1249,7 @@ class Builder:
                         f"CASE WHEN _up IS NOT NULL THEN md5(_up || ':' || _parent) END, _path, _sheet, _row, _page, "
                         f"_pid, hash({fp}), {exprs} FROM {body} WHERE _status='record'"
                     )
-                    self._cell_issues(ds, some[0], types, body)
+                    self._cell_issues(ds, some, types, body)
                     if any(set(p.counts) - {"record", "blank"} for p in some):
                         bad = ", ".join(f"c{c}" for c in some[0].region.cols)
                         self.con.execute(
@@ -1299,11 +1299,13 @@ class Builder:
             f"WHERE _row BETWEEN _first AND _last{side})"
         )
 
-    def _cell_issues(self, ds: str, p: Part, types: dict[str, str], body: str) -> None:
+    def _cell_issues(self, ds: str, parts: list[Part], types: dict[str, str], body: str) -> None:
+        p = parts[0]
+        doubtful = {i for x in parts for i, kd in enumerate(x.kinds) if not kd.clean or kd.kind == "text"}
         bad = [
             (k, c, f"(NOT blank_typed(c{c}) AND {cast_sql(f'c{c}', kd, types[k])} IS NULL)")
-            for k, c, kd in zip(p.keys, p.region.cols, p.kinds)
-            if types[k] != "VARCHAR" and (not kd.clean or kd.kind == "text")
+            for i, (k, c, kd) in enumerate(zip(p.keys, p.region.cols, p.kinds))
+            if types[k] != "VARCHAR" and i in doubtful
         ]
         if not bad:
             return

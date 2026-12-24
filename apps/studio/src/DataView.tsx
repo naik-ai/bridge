@@ -8,16 +8,20 @@ const numeric = (t: string) => /INT|DECIMAL|DOUBLE/.test(t);
 
 export function DataView({ version, tables, table, onTable }: { version: string; tables: Table[]; table?: string; onTable: (t: string) => void }) {
   const [pg, setPg] = useState(false);
+  const [find, setFind] = useState('');
   const may = useContext(Access);
   const current = tables.find((t) => t.name === table) ?? [...tables].filter((t) => !t.derived).sort((a, b) => b.rows - a.rows)[0] ?? tables[0];
   if (!current) return <p className="empty">No tables were found in these files. Check Review for reasons.</p>;
   return (
     <div className="split">
       <aside className="list" aria-label="Tables">
-        {tables.map((t) => (
-          <button key={t.name} aria-current={t === current ? 'true' : undefined} onClick={() => onTable(t.name)}>
-            <span>{t.name}</span><small>{num(t.rows)}</small>
-          </button>))}
+        {tables.length > 20 && <input type="search" aria-label="Find a table" placeholder={`Find in ${num(tables.length)} tables`} value={find} onChange={(e) => setFind(e.target.value)} />}
+        <div className="names">
+          {tables.filter((t) => t.name.includes(find.trim().toLowerCase().replace(/[\s-]+/g, '_'))).map((t) => (
+            <button key={t.name} title={t.name} aria-current={t === current ? 'true' : undefined} onClick={() => onTable(t.name)}>
+              <span>{t.name}</span><small>{num(t.rows)}</small>
+            </button>))}
+        </div>
         {atLeast(may.role, may.exports) && <h3>Export</h3>}
         {atLeast(may.role, may.exports) && [['csv', 'CSV files'], ['xlsx', 'Excel workbook'], ['parquet', 'Parquet files'], ['duckdb', 'DuckDB file'], ['json', 'JSON files'], ['sql', 'SQL script']].map(([f, l]) => (
           <a key={f} href={url(`/api/export/${f}`)} download><Download size={14} aria-hidden /><span>{l}</span></a>))}

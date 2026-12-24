@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 
 NULLS = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan')"
-NULLS_TYPED = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan', 'na', 'none', 'nil', 'tbc', '.', '..')"  # SAS and Stata write a missing number as a dot
+NULLS_TYPED = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan', 'na', 'none', 'nil', '.', '..')"  # SAS and Stata write a missing number as a dot
 ISO = [
     "%Y-%m-%d",
     "%Y-%m-%d %H:%M:%S",
@@ -65,10 +65,10 @@ MACROS = [
     f"CREATE OR REPLACE TEMP MACRO d_mdy(x) AS coalesce(try_strptime(trim(x), {_fmts(MDY)}), d_iso(x))",
     r"CREATE OR REPLACE TEMP MACRO d_serial(x) AS CASE WHEN regexp_full_match(trim(x), '[2-6]\d{4}') "
     "THEN (DATE '1899-12-30' + trim(x)::INT)::TIMESTAMP END",
-    # A cell printed as ##### was too narrow for its value, and #REF! is a formula that failed. Either way the value is
+    # "tbc" is a value still to come. A cell printed as ##### was too narrow for its value, and #REF! is a formula that failed. Either way the value is
     # unknown and says nothing about its column.
     r"CREATE OR REPLACE TEMP MACRO clipped(x) AS regexp_full_match(trim(coalesce(x, '')), "
-    r"'#{3,}|#(REF!|N/A|VALUE!|DIV/0!|NAME\?|NUM!|NULL!|SPILL!|CALC!|FIELD!|BLOCKED!)')",
+    r"'(?i:tb[acd])|#{3,}|#(REF!|N/A|VALUE!|DIV/0!|NAME\?|NUM!|NULL!|SPILL!|CALC!|FIELD!|BLOCKED!)')",
     f"CREATE OR REPLACE TEMP MACRO blank(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS})",
     f"CREATE OR REPLACE TEMP MACRO blank_typed(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS_TYPED})",
 ]

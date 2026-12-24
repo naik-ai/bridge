@@ -1629,3 +1629,19 @@ def test_no_links_through_months_or_columns_without_a_name(tmp_path):
     }
     _, con = quick(tmp_path, files)
     assert con.execute("SELECT count(*) FROM _meta.relationships").fetchone() == (0,)
+
+
+def test_a_value_still_to_come_is_listed(tmp_path):
+    rows = "".join(f"Fund {i},{'tbc' if i == 4 else i * 10}\n" for i in range(1, 12))
+    _, con = quick(tmp_path, {"grants.csv": "Fund,Grant\n" + rows})
+    assert con.execute(f'SELECT sum("grant")::INT FROM {only(con)}').fetchone() == (620,)
+    assert con.execute("SELECT col, raw FROM _meta.cell_issues").fetchall() == [("grant", "tbc")]
+
+
+def test_unreadable_cells_are_listed_for_every_file(tmp_path):
+    of = lambda odd: (
+        "Fund,Grant\n"
+        + "".join(f"Fund {i}{odd},{odd or i * 10}\n" if i == 4 else f"Fund {i}{odd},{i * 10}\n" for i in range(1, 30))
+    )
+    _, con = quick(tmp_path, {"a.csv": of(""), "b.csv": of("see note"), "c.csv": of("")})
+    assert con.execute("SELECT raw FROM _meta.cell_issues").fetchall() == [("see note",)]

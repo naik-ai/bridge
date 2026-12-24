@@ -2,7 +2,7 @@ import dagre from '@dagrejs/dagre';
 import { Background, Controls, type Edge, Handle, MarkerType, type Node, type NodeProps, Position, ReactFlow } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useDeferredValue, useMemo, useState } from 'react';
 import { type Graph, type Layout, type Review, type Table, num, plural, waiting } from './api';
 
 type Kind = 'source' | 'layout' | 'table' | 'output';
@@ -89,13 +89,55 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
   return { nodes, edges };
 }
 
+const MANY = 24, FEW = 12;
+
+/** Hundreds of tables cannot be read on one chart. The largest are drawn first, and a search draws what it finds with
+    the tables linked to it. */
+function part(graph: Graph, find: string, all: boolean): { graph: Graph; found: number; total: number } {
+  const own = graph.tables.filter((t) => !t.output && !t.derived);
+  const total = own.length, word = find.trim().toLowerCase();
+  if (all || (total <= MANY && !word)) return { graph, found: total, total };
+  const said = new Map<string, string>();
+  for (const l of graph.layouts) said.set(l.dataset, `${said.get(l.dataset) ?? l.dataset} ${l.example} ${l.sheet ?? ''} ${l.folders.join(' ')}`.toLowerCase());
+  const hits = own.filter((t) => !word || (said.get(t.name) ?? t.name.toLowerCase()).includes(word)).sort((a, b) => b.rows - a.rows);
+  const keep = new Set(hits.slice(0, FEW).map((t) => t.name));
+  const near = new Set(keep);
+  for (const r of graph.relationships) {
+    if (keep.has(r.from_table)) near.add(r.to_table);
+    if (word && keep.has(r.to_table) && near.size < MANY) near.add(r.from_table);
+  }
+  const outputs = graph.outputs.filter((o) => near.has(o.source_table));
+  for (const o of outputs) near.add(o.name);
+  return {
+    found: hits.length, total,
+    graph: {
+      ...graph, outputs, tables: graph.tables.filter((t) => near.has(t.name)), layouts: graph.layouts.filter((l) => near.has(l.dataset)),
+      relationships: graph.relationships.filter((r) => near.has(r.from_table) && near.has(r.to_table)),
+    },
+  };
+}
+
 export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; reviews: Review[]; onAsk: (q: string) => void; onOpen: (t: string) => void }) {
-  const { nodes, edges } = useMemo(() => describe(graph), [graph]);
+  const [find, setFind] = useState('');
+  const [all, setAll] = useState(false);
+  const wanted = useDeferredValue(find);
+  const view = useMemo(() => part(graph, wanted, all), [graph, wanted, all]);
+  const { nodes, edges } = useMemo(() => describe(view.graph), [view]);
+  const drawn = Math.min(view.found, FEW);
   const [pick, setPick] = useState<Data>();
   const lost = graph.files.filter((f) => !['parsed', 'duplicate', 'archive', 'replaced', 'register'].includes(f.status));
+  const why = [...lost.reduce((m, f) => m.set(f.reason ?? f.status, [...(m.get(f.reason ?? f.status) ?? []), f]), new Map<string, typeof lost>())].sort((a, b) => b[1].length - a[1].length);
   return (
     <div className="split">
       <div className="canvas">
+        {view.total > MANY && (
+          <div className="finder">
+            <input type="search" aria-label="Find a table, file or folder" placeholder="Find a table, file or folder" value={find} onChange={(e) => { setFind(e.target.value); setAll(false); setPick(undefined); }} />
+            <span role="status">{all ? `All ${num(view.total)} tables` : wanted.trim() ? `${num(drawn)} of ${num(view.found)} found, with the tables linked to them` : `The ${drawn} largest of ${num(view.total)} tables`}</span>
+            <button className="btn" onClick={() => { setAll(!all); setFind(''); }}>{all ? 'Show the largest' : 'Show all'}</button>
+          </div>
+        )}
+        {!nodes.length && <p className="empty">Nothing is called “{wanted}”.</p>}
         <ReactFlow defaultNodes={nodes} defaultEdges={edges} key={JSON.stringify(nodes.map((n) => [n.id, n.data.lines]))} nodeTypes={nodeTypes} fitView
           fitViewOptions={{ maxZoom: 1, padding: 0.08 }} minZoom={0.1} nodesConnectable={false} deleteKeyCode={null}
           onNodeClick={(_, n) => setPick(n.data)} onPaneClick={() => setPick(undefined)}
@@ -115,7 +157,12 @@ export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; revi
       )}
       {!pick && lost.length > 0 && (
         <aside className="detail narrow"><h2>Not loaded</h2>
-          <ul className="plain">{lost.map((f) => <li key={f.id}><b>{f.path}</b><span>{f.reason}</span>{f.status === 'needs_extraction' && f.path.includes('.htm') && <button className="btn" onClick={() => onAsk(`Read the page ${f.path} and turn its main records into a table.`)}>Ask the assistant to read it</button>}</li>)}</ul>
+          {why.map(([reason, files]) => (
+            <details key={reason} open={why.length < 4 && files.length < 6}>
+              <summary><b>{plural(files.length, 'file')}</b> {reason}</summary>
+              <ul className="plain">{files.map((f) => <li key={f.id}><span>{f.path}</span>{f.status === 'needs_extraction' && f.path.includes('.htm') && <button className="btn" onClick={() => onAsk(`Read the page ${f.path} and turn its main records into a table.`)}>Ask the assistant to read it</button>}</li>)}</ul>
+            </details>
+          ))}
           <h2>Set aside</h2>
           <ul className="plain">{graph.rejected.map((r) => <li key={r.reason}><span>{plural(r.rows, 'row')}: {SET_ASIDE[r.reason] ?? r.reason.replace(/_/g, ' ')}</span></li>)}</ul>
           <p className="muted">{plural(reviews.filter(waiting).length, 'question')} and {plural(reviews.filter((r) => r.options.length === 0).length, 'note')} in Review.</p>
@@ -125,7 +172,7 @@ export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; revi
   );
 }
 
-const SET_ASIDE: Record<string, string> = { page_edge: 'printed at the edge of every page', deleted: 'marked as deleted in the file', total: 'totals, not records', header: 'headings', repeated_header: 'headings repeated', outside_table: 'titles and notes outside a table', beside_table: 'cells beside a table' };
+const SET_ASIDE: Record<string, string> = { page_edge: 'printed at the edge of every page', deleted: 'marked as deleted in the file', total: 'totals, not records', header: 'headings', repeated_header: 'headings repeated', outside_table: 'titles and notes outside a table', beside_table: 'cells beside a table', note: 'notes inside a table' };
 const HOW: Record<string, string> = { vocabulary: 'Known name', header: 'Kept as is', decision: 'Your decision' };
 function LayoutDetail({ l }: { l: Layout }) {
   return <>
