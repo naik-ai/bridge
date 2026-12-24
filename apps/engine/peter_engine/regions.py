@@ -211,7 +211,9 @@ def _second_header(body: list, h: int, cols: list[int], target: float) -> list[s
     return [(body[h + 1][c] or "").strip() for c in cols]
 
 
-def row_status_sql(r: Region, sum_rows: list[int], header: list[str | None] | None) -> str:
+def row_status_sql(
+    r: Region, sum_rows: list[int], header: list[str | None] | None, edge_rows: list[int] | None = None
+) -> str:
     """SQL CASE labelling each body row. Anything not 'record' is kept in _meta.rejected_rows."""
     cs = [f"c{c}" for c in r.cols]
     filled = " + ".join(f"({c} IS NOT NULL)::INT" for c in cs)
@@ -219,6 +221,8 @@ def row_status_sql(r: Region, sum_rows: list[int], header: list[str | None] | No
     half = max(1, len(cs) // 2)
     label = r"^(sub|grand|running|overall)?[\s-]*totals?\s*[:=]?$|^(sub|grand)[\s-]*totals?\b|^totals?\s+(for|of)\b|^(count|sum)\s*[:=]$"
     parts = [f"WHEN ({filled}) = 0 THEN 'blank'"]
+    if edge_rows:
+        parts.append(f"WHEN _row IN ({','.join(map(str, edge_rows))}) THEN 'page_edge'")
     if header:
         same = " AND ".join(f"{c} IS NOT DISTINCT FROM {_lit(h)}" for c, h in zip(cs, header))
         parts.append(f"WHEN {same} THEN 'repeated_header'")

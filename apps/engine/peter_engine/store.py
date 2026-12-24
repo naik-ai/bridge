@@ -34,7 +34,13 @@ CREATE TABLE IF NOT EXISTS decisions(
 CREATE TABLE IF NOT EXISTS profiles(part TEXT PRIMARY KEY, sig TEXT NOT NULL, counts TEXT NOT NULL, stats TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pages(
   source INTEGER PRIMARY KEY, url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS origins(source INTEGER PRIMARY KEY, origin TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS origins_at ON origins(origin);
+CREATE TABLE IF NOT EXISTS places(
+  name TEXT PRIMARY KEY, kind TEXT NOT NULL, spec TEXT NOT NULL, added_at TEXT NOT NULL,
+  synced_at TEXT, report TEXT, stamps TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reads(source INTEGER PRIMARY KEY, recipe TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS members(archive TEXT NOT NULL, source INTEGER NOT NULL, PRIMARY KEY(archive, source));
 CREATE TABLE IF NOT EXISTS queries(name TEXT PRIMARY KEY, sql TEXT NOT NULL, saved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS builds(
   id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, file TEXT NOT NULL, summary TEXT NOT NULL);
@@ -54,6 +60,8 @@ DECISION_KINDS = {
 MAX_ARCHIVE_DEPTH = 4
 MAX_ARCHIVE_BYTES = 20 * 1024**3
 MAX_ARCHIVE_RATIO = 200
+MAIL = ("eml", "msg", "mbox")
+OPENED = ("gz", "tgz", "tar", "zip", *MAIL)
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 
@@ -112,14 +120,52 @@ class Workspace:
         path = Path(path).expanduser().resolve()
         if not path.exists():
             raise FileNotFoundError(path)
-        counts = {"new": 0, "duplicate": 0, "already_known": 0, "failed": 0}
+        counts = {"new": 0, "duplicate": 0, "already_known": 0, "failed": 0, "updated": 0}
         files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
         for f in files:
             if f.name in SKIP_NAMES or f.is_relative_to(self.root):
                 continue
             name = f.name if path.is_file() else f"{path.name}/{f.relative_to(path).as_posix()}"
-            self._add(f, name, counts, 0)
+            self.put(f, name, str(f), counts)
         return counts
+
+    def put(self, f: Path, name: str, origin: str, counts: dict[str, int]) -> int | None:
+        """Add a file that came from a known place. A newer version of the same place takes over from the older one,
+        which stays on disk with its history. Returns the id of the file's own entry."""
+        touched: list[tuple[str, str | None]] = []
+        self._touched = touched
+        self._add(f, name, counts, 0)
+        with self.db() as c:
+            own = None
+            live = set()
+            for path, sha in touched:
+                row = c.execute("SELECT id, status FROM sources WHERE path=? AND sha IS ?", (path, sha)).fetchone()
+                own = own or row["id"]
+                live.add(row["id"])
+                c.execute("INSERT OR REPLACE INTO origins VALUES(?,?)", (row["id"], origin + path[len(name) :]))
+                if row["status"] == "replaced":  # an earlier version is back
+                    c.execute("UPDATE sources SET status='pending', reason=NULL WHERE id=?", (row["id"],))
+            old = c.execute(
+                "SELECT s.id, s.sha FROM origins o JOIN sources s ON s.id=o.source "
+                "WHERE (o.origin=? OR substr(o.origin, 1, ?)=?) AND s.status!='replaced'",
+                (origin, len(origin) + 1, origin + "!"),
+            ).fetchall()
+            for r in old:
+                if r["id"] in live:
+                    continue
+                c.execute(
+                    "UPDATE sources SET status='replaced', reason=? WHERE id=?",
+                    (f"A newer version was added on {now()[:10]}", r["id"]),
+                )
+                counts["updated"] = counts.get("updated", 0) + 1
+                # A copy that was set aside because of this file now stands for itself.
+                c.execute(
+                    "UPDATE sources SET status='pending', reason=NULL WHERE id=(SELECT id FROM sources WHERE sha=? "
+                    "AND status='duplicate' AND NOT EXISTS (SELECT 1 FROM sources WHERE sha=? "
+                    "AND status NOT IN ('duplicate','replaced')) ORDER BY id LIMIT 1)",
+                    (r["sha"], r["sha"]),
+                )
+        return own
 
     def add_page(self, url: str, data: bytes, ext: str) -> dict[str, int]:
         """Store a snapshot of a web address. A newer snapshot replaces the older one, which stays on disk."""
@@ -132,17 +178,11 @@ class Workspace:
         tmp = self.root / "tmp" / hashlib.sha256(url.encode()).hexdigest()
         try:
             tmp.write_bytes(data)
-            self._add(tmp, name, counts, 0)
+            own = self.put(tmp, name, url, counts)
         finally:
             tmp.unlink(missing_ok=True)
         with self.db() as c:
-            row = c.execute("SELECT id FROM sources WHERE path=? ORDER BY id DESC LIMIT 1", (name,)).fetchone()
-            c.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?)", (row["id"], url, now()))
-            c.execute(
-                "UPDATE sources SET status='replaced', reason='A newer copy of this page was saved' "
-                "WHERE path=? AND id!=? AND status!='duplicate'",
-                (name, row["id"]),
-            )
+            c.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?)", (own, url, now()))
         return counts
 
     def page_html(self, page: str) -> tuple[str, str]:
@@ -175,10 +215,19 @@ class Workspace:
             self._record(name, None, 0, ext, "failed", f"Could not read file: {e}")
             counts["failed"] += 1
             return
+        self._touched.append((name, sha))
         if self.rows("SELECT 1 FROM sources WHERE path=? AND sha=?", name, sha):
             counts["already_known"] += 1
+            if ext in OPENED:  # what is inside is known too
+                self._touched += [
+                    (r["path"], r["sha"])
+                    for r in self.rows(
+                        "SELECT s.path, s.sha FROM members m JOIN sources s ON s.id=m.source WHERE m.archive=?", sha
+                    )
+                    if r["path"].startswith(name + "!")
+                ]
             return
-        twin = self.rows("SELECT path FROM sources WHERE sha=? AND status!='duplicate' LIMIT 1", sha)
+        twin = self.rows("SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced') LIMIT 1", sha)
         dest = self.blob(sha)
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -189,13 +238,17 @@ class Workspace:
             self._record(name, sha, size, ext, "duplicate", f"Identical to {twin[0]['path']}")
             counts["duplicate"] += 1
             return
-        if ext in ("gz", "tgz", "tar"):
+        if ext in OPENED:
             self._record(name, sha, size, ext, "archive", None)
-            self._untar(dest, name, counts, depth + 1)
-            return
-        if ext == "zip":
-            self._record(name, sha, size, ext, "archive", None)
-            self._unzip(dest, name, counts, depth + 1)
+            at = len(self._touched)
+            open_ = self._unzip if ext == "zip" else self._unpost if ext in MAIL else self._untar
+            open_(dest, name, counts, depth + 1)
+            with self.db() as c:
+                for path, inner in self._touched[at:]:
+                    c.execute(
+                        "INSERT OR IGNORE INTO members SELECT ?, id FROM sources WHERE path=? AND sha IS ?",
+                        (sha, path, inner),
+                    )
             return
         self._record(name, sha, size, ext, "pending", None)
         counts["new"] += 1
@@ -229,6 +282,30 @@ class Workspace:
                         tmp.unlink(missing_ok=True)
         except zipfile.BadZipFile as e:
             fail(f"Corrupt archive: {e}")
+
+    def _unpost(self, f: Path, name: str, counts: dict[str, int], depth: int) -> None:
+        """Mail messages: every attachment, and the text itself when it is laid out in HTML, where tables live."""
+        from . import mail
+
+        if depth > MAX_ARCHIVE_DEPTH:
+            counts["failed"] += 1
+            return self._record(f"{name}!", None, 0, "", "failed", "Messages nested too deeply")
+        used: dict[str, int] = {}
+        try:
+            for member, data in mail.parts(f, PurePosixPath(name).suffix.lower().lstrip(".")):
+                n = used[member] = used.get(member, 0) + 1
+                if n > 1:
+                    p = PurePosixPath(member)
+                    member = f"{p.with_suffix('')} ({n}){p.suffix}"
+                tmp = self.root / "tmp" / hashlib.sha256(f"{name}!{member}".encode()).hexdigest()
+                try:
+                    tmp.write_bytes(data)
+                    self._add(tmp, f"{name}!{member}", counts, depth)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        except Exception as e:  # mail in the wild breaks its own rules in many ways
+            counts["failed"] += 1
+            self._record(f"{name}!", None, 0, "", "failed", f"Message could not be opened: {e}")
 
     def _untar(self, f: Path, name: str, counts: dict[str, int], depth: int) -> None:
         """tar, tar.gz and single .gz files. Streams are cut off at a size limit; links are never followed."""

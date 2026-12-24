@@ -192,6 +192,7 @@ VAT_BASIS = [
     (re.compile(r"\b(amount|value|total)\b.*\b(net of|excl|excluding|ex|exc|less) vat$"), "net_amount"),
     (re.compile(r"\b(amount|value|total)\b.*\b(incl|including|inc) vat$"), "gross_amount"),
 ]
+WRITTEN = {re.sub(r"\W+", "", n): n for n in LOOKUP if " " in n}  # vocabulary by letters alone
 REFERENCE = re.compile(r"(^|_)(ref|reference)(_|$)")
 NOISE = {"gbp", "usd", "eur", "£", "$", "€", "the"}
 
@@ -229,12 +230,15 @@ def map_columns(
     how: list[str] = []
     conflicts: list[str] = []
     pays_someone = any(LOOKUP.get(phrase(n)) == "supplier_name" for n in names)
+    no_amount = pays_someone and not any(LOOKUP.get(phrase(n)) in MONEY for n in names)
     for n, k in zip(names, kinds):
         p = phrase(n)
         choice = decided.get(f"{family}|{p}") or decided.get(f"*|{p}")
         known = LOOKUP.get(p) or next((c for rx, c in VAT_BASIS if rx.search(p)), None)
         if p in ("organisation name", "organization name") and pays_someone:
             known = "publisher_name"  # the supplier has its own column, so this is who is paying
+        if not known and no_amount and p in ("total", "grand total", "total value") and compatible("number", k):
+            known, no_amount = "amount", False  # the only money in a list of who was paid
         if not known and not choice:  # "suppllier id" is a misspelling, not a new column
             near = {c for c in CONCEPTS if one_letter_apart(slug(n), c) and compatible(CONCEPTS[c][0], k)}
             if len(near) == 1 and not near & {LOOKUP.get(phrase(x)) for x in names}:
@@ -258,6 +262,23 @@ def map_columns(
         keys.append(key)
         how.append(why)
     return keys, how, conflicts
+
+
+BROKEN = re.compile(r"(?<=[^\W\d_]{3}) (?!(?:of|to|in|no|id|by|on|at|or|is|a|vat|ref)\b)([a-z]{1,2})(?=$|[ /)])")
+
+
+def mend(names: list[str], proper: dict[str, str]) -> list[str]:
+    """Headings wrapped in a narrow PDF column break inside words: "TransactionN umber". Another file of the same
+    kind, or the vocabulary, shows how they are written; failing that a stray letter or two rejoins its word."""
+    out = []
+    for n in names:
+        use = proper.get(squeeze(n), n)
+        out.append(use if use != n else BROKEN.sub(r"\1", n))
+    return out
+
+
+def squeeze(s: str) -> str:
+    return re.sub(r"[\W_]+", "", s).lower()
 
 
 def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:

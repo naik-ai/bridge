@@ -134,7 +134,7 @@ def add(ws: Any, url: str, pages: int = 1) -> dict:
                 final, data, ctype = _get(c, at)
                 ext = _ext(final, ctype)
                 for k, n in ws.add_page(at, data, ext).items():
-                    counts[k] += n
+                    counts[k] = counts.get(k, 0) + n
                 at = next_link(data.decode("utf-8", "replace"), final) if ext == "html" else None
     except httpx.HTTPError as e:
         if not done or not sum(counts.values()):

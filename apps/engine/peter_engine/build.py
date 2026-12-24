@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,14 @@ MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
 RESERVED = ("organisations", "organisation_names", "registered_companies", "possible_payment_contracts")
 NESTED = ("json", "xml", "avro", "sql")  # each list or table inside the file has its own meaning
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+NAMED_MONTH = re.compile(
+    r"(?<![a-z])(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\W_]*((?:20)?\d\d)(?!\d)", re.I
+)
+# What a question is for. URGENT: until it is answered some values are missing or a file is held back. DONE: already
+# settled on evidence, and can be undone. Anything else can wait: the data is complete and correct either way.
+URGENT = {"overlap", "date_order", "output"}
+DONE = {"same_kind", "same_layout"}
 GATHERED = {  # note kinds that can occur once per name or file -> title when there are many
     "org_ambiguous": "{n} names are used with several company numbers",
     "registry_ambiguous": "{n} names fit several registered companies",
@@ -170,9 +179,11 @@ class Builder:
     ) -> None:
         """`options` are ready-made decisions: {label, kind, key, value}."""
         rid = h(kind, key)
+        need = "" if not options else "undo" if kind in DONE else "now" if kind in URGENT else "later"
         self.reviews[rid] = dict(
             id=rid,
             kind=kind,
+            need=need,
             key=key,
             title=title,
             why=why,
@@ -343,7 +354,10 @@ class Builder:
             before = len(self.parts)
             for r in found:
                 st = regions.row_status_sql(
-                    r, meta.get("sum_rows") or [], header_cells.get(r.idx) if header_cells else None
+                    r,
+                    meta.get("sum_rows") or [],
+                    header_cells.get(r.idx) if header_cells else None,
+                    meta.get("edge_rows"),
                 )
                 if meta.get("header"):
                     st = "'record'"
@@ -434,6 +448,14 @@ class Builder:
     # ---- 3. layouts and datasets -------------------------------------------
     def group(self) -> None:
         fams: dict[str, list[Part]] = defaultdict(list)
+        printed = [p for p in self.parts if p.grid["kind"] in ("pdf", "image")]
+        if printed:
+            proper = dict(semantics.WRITTEN)
+            for p in self.parts:
+                if p.grid["kind"] not in ("pdf", "image"):
+                    proper |= {semantics.squeeze(n): n for n in p.region.names}
+            for p in printed:
+                p.region.names = semantics.mend(p.region.names, proper)
         for p in self.parts:
             headerless = "no_header" in p.region.issues
             sig = [semantics.phrase(n) for n in p.region.names]
@@ -475,7 +497,9 @@ class Builder:
                     sum(m.counts.get("record", 0) for m in members),
                     {"columns": members[0].region.names},
                 )
-            self._date_order(f, members)
+        self._publisher_dates(order, fams)
+        for f in order:
+            self._date_order(f, fams[f])
 
         leader: dict[str, str] = {}
         groups: dict[str, list[str]] = {}
@@ -511,6 +535,8 @@ class Builder:
                 if means[f] and not same and means[f] == means[g] and not any(files[f] & files[x] for x in groups[g]):
                     same = (g, s)
             s, g, shared = best
+            if not forced and s < MERGE_AT:
+                forced = self._successor(f, groups, fams, decided)
             if forced:
                 leader[f] = forced
             elif s >= MERGE_AT and len(shared) >= min(3, len(a.keys)):
@@ -649,6 +675,116 @@ class Builder:
                 m.date_source = {keys[m.keys.index(k)]: v for k, v in m.date_source.items() if k in m.keys}
                 m.keys, m.how = keys, how
 
+    def _values(self, p: Part, i: int) -> set[str]:
+        c = f"c{p.region.cols[i]}"
+        got = self.con.execute(
+            f"SELECT DISTINCT lower(trim({c})) FROM {self.body(p)} WHERE _status='record' AND NOT blank({c}) LIMIT 5000"
+        )
+        return {v for (v,) in got.fetchall()}
+
+    def _alike(self, a: Part, i: int, b: Part, j: int) -> bool:
+        if "integer" in (a.kinds[i].kind, b.kinds[j].kind):
+            return False  # small whole numbers agree by chance
+        x, y = self._values(a, i), self._values(b, j)
+        return min(len(x), len(y)) >= 2 and len(x & y) >= 0.5 * min(len(x), len(y))
+
+    def _successor(self, f: str, groups: dict, fams: dict, decided: dict) -> str | None:
+        """One publisher's list after it renamed some headings: as many columns, in the same places, and each renamed
+        one holds the same values as before. All of it has to agree, or the layouts are only suggested."""
+        a = fams[f][0]
+        n = len(a.keys)
+        if n < 5 or "no_header" in a.region.issues or a.grid["kind"] in NESTED:
+            return None
+        for g, members in groups.items():
+            for x in members:
+                b = fams[x][0]
+                if len(b.keys) != n or _folder_path(b) != _folder_path(a) or "no_header" in b.region.issues:
+                    continue
+                if decided.get("|".join(sorted((f, x)))) is False or b.grid["kind"] in NESTED:
+                    continue
+                differ = [i for i in range(n) if a.keys[i] != b.keys[i]]
+                if not differ or len(differ) > n / 2 or any(a.keys[i] in b.keys or b.keys[i] in a.keys for i in differ):
+                    continue
+                one = lambda p, fam: sum(semantics._family(k.kind) == fam for k in p.kinds) == 1
+                known = {"empty"}
+                for i in differ:
+                    ka, kb = a.kinds[i].kind, b.kinds[i].kind
+                    fam = semantics._family(ka)
+                    if known & {ka, kb} or fam != semantics._family(kb):
+                        break
+                    if fam == "date" and one(a, fam) and one(b, fam):
+                        continue
+                    if fam == "number" and set(a.keys[i].split("_")) & set(b.keys[i].split("_")):
+                        continue
+                    if not self._alike(a, i, b, i):
+                        break
+                else:
+                    renamed = [f"{a.region.names[i]} = {b.region.names[i]}" for i in differ]
+                    for m in fams[f]:
+                        m.keys, m.how = [*m.keys], [*m.how]
+                        m.date_source = {b.keys[a.keys.index(k)]: v for k, v in m.date_source.items()}
+                    keys = [*b.keys]
+                    for m in fams[f]:
+                        for i in differ:
+                            m.keys[i], m.how[i] = keys[i], "same place and values"
+                    pair = "|".join(sorted((f, x)))
+                    self.review(
+                        "same_layout",
+                        pair,
+                        f"Renamed headings were recognised in {a.grid['where']}",
+                        f"It has the same {n} columns in the same order as {b.grid['where']}, from the same folder, and "
+                        "the renamed ones hold the same values.",
+                        "Nothing, unless they are different lists.",
+                        sum(m.counts.get("record", 0) for m in fams[f]),
+                        renamed,
+                        [dict(label="Keep separate", kind="merge_families", key=pair, value=False)],
+                    )
+                    return g
+        return None
+
+    def _publisher_dates(self, order: list[str], fams: dict[str, list[Part]]) -> None:
+        """A publisher writes dates one way. Its other files settle the ones that could be read both ways; so does a
+        month in the file's name, when only one reading puts the dates in that month."""
+        ways: dict[str, set[str]] = defaultdict(set)
+        unsure = []
+        for f in order:
+            for p in fams[f]:
+                for i, k in enumerate(p.kinds):
+                    if k.fmt == "ambiguous":
+                        unsure.append((p, i))
+                    elif (way := k.fmt.removesuffix("+serial")) in ("dmy", "mdy"):
+                        ways[_folder_path(p)].add(way)
+        for p, i in unsure:
+            way = self._named_month(p, i)
+            said = "the month in the file name"
+            if not way and len(ways[_folder_path(p)]) == 1 and _folder(p):
+                (way,) = ways[_folder_path(p)]
+                said = "other files in this folder"
+            if way:
+                p.kinds[i] = Kind(p.kinds[i].kind, way)
+                p.date_source[p.keys[i]] = said
+
+    def _named_month(self, p: Part, i: int) -> str | None:
+        name = Path(p.source["path"].split("!")[-1]).stem + " " + (p.grid["sheet"] or "")
+        found = {
+            (int(y) if len(y) == 4 else 2000 + int(y), MONTHS.index(m.lower()[:3]) + 1)
+            for m, y in NAMED_MONTH.findall(name)
+        }
+        if len(found) != 1:
+            return None
+        year, month = found.pop()
+        c = f"c{p.region.cols[i]}"
+        share = []
+        for way in ("dmy", "mdy"):
+            hit, n = self.con.execute(
+                f"SELECT count(*) FILTER (year(d) = {year} AND month(d) = {month}), count(d) FROM "
+                f"(SELECT d_{way}({c}) AS d FROM {self.body(p)} WHERE _status='record')"
+            ).fetchone()
+            share.append(hit / n if n else 0)
+        if max(share) >= 0.9 and min(share) <= 0.5:
+            return "dmy" if share[0] > share[1] else "mdy"
+        return None
+
     def _date_order(self, fam: str, members: list[Part]) -> None:
         """01/02/2024 is unknowable alone; other files in the same layout usually settle it."""
         for i, key in enumerate(members[0].keys):
@@ -691,6 +827,18 @@ class Builder:
                                 if y in a.keys or x in b.keys:
                                     continue
                                 seen.add((x, y))
+                                i, j = a.keys.index(x), b.keys.index(y)
+                                if self._alike(
+                                    a, i, b, j
+                                ):  # a typing slip: the name nearly agrees and so do the values
+                                    use = max((x, y), key=lambda k: sum(k in p.keys for p in parts))
+                                    for m in parts:
+                                        for k in {x, y} - {use}:
+                                            if k in m.keys and use not in m.keys:
+                                                at = m.keys.index(k)
+                                                m.keys, m.how = [*m.keys], [*m.how]
+                                                m.keys[at], m.how[at] = use, "spelling"
+                                    break
                                 self._ask_same(ds, x, y, fams, fa, fb, "Their names differ by one letter.")
             for role in ("date", "number", "reference"):
                 holds: dict[str, list[str]] = defaultdict(list)  # column -> layouts where it is the only one
@@ -848,7 +996,9 @@ class Builder:
             cells = [f"c{i}" for i in range(g["ncols"])]
             if not cells:
                 continue
-            src = self.ws.rows("SELECT path FROM sources WHERE sha=? AND status!='duplicate'", g["sha"])[0]["path"]
+            src = self.ws.rows(
+                "SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced')", g["sha"]
+            )[0]["path"]
             self.con.execute(
                 f"INSERT INTO _meta.rejected_rows SELECT '{readers.sql_str(src)}', "
                 f"'{readers.sql_str(g['sheet'] or '')}', NULL, _row, CASE WHEN {head} THEN 'header' "
@@ -923,6 +1073,7 @@ class Builder:
                     JOIN prints y ON y._part = p.b AND y._fp = x._fp GROUP BY p.a, p.b, p.n ORDER BY p.n DESC, 1, 2
                     """).fetchall()
                 self.con.execute("DROP TABLE near_pairs")
+            pairs += self._twins(ds, by, {x for a, b, _ in pairs for x in (a, b)}, rows)
             self.con.execute("DROP TABLE prints")
             rank = {p.id: (p.source["id"], p.id) for p in parts}
             ask: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -935,6 +1086,8 @@ class Builder:
                 inside = common == rows[new], common == rows[old]
                 if not choice and any(inside):  # every record is in the other file, so holding it loses nothing
                     drop, keep = (new, old) if inside[0] else (old, new)
+                    if all(inside) and len(by[drop].keys) > len(by[keep].keys):
+                        drop, keep = keep, drop  # the fuller of two equal lists stays
                     self.copies.append((by[drop], by[keep], rows[drop]))
                 else:
                     drop, keep = (old, new) if choice == "newer" else (new, old)
@@ -997,6 +1150,45 @@ class Builder:
                     self.con.execute(f"DELETE FROM {q(ds)} WHERE {w}")
             if not moved:
                 break
+
+    def _twins(self, ds: str, by: dict[str, Part], seen: set[str], rows: dict[str, int]) -> list[tuple[str, str, int]]:
+        """One list published twice in different forms, such as a PDF beside a CSV with a column more. Same folder, as
+        many records and the same total, and then record by record on the columns both have."""
+        money = [k for k, t in self.columns[ds].items() if t.startswith("DECIMAL")]
+        places: dict[tuple, list[Part]] = defaultdict(list)
+        for p in by.values():
+            if p.id not in seen and rows.get(p.id, 0) >= 20:
+                places[_folder_path(p), next((k for k in money if k in p.keys), None)].append(p)
+        out = []
+        for (_, key), some in places.items():
+            if key is None or len(some) < 2 or len({p.family for p in some}) < 2:
+                continue
+            ids = ", ".join(f"'{p.id}'" for p in some)
+            sums: dict[Any, list[str]] = defaultdict(list)
+            for part, s in self.con.execute(
+                f"SELECT _part, sum({q(key)}) FROM {q(ds)} WHERE _part IN ({ids}) GROUP BY 1 ORDER BY 1"
+            ).fetchall():
+                if s:
+                    sums[s].append(part)
+            for a, b in (pair for g in sums.values() for pair in combinations(g, 2)):
+                if by[a].family == by[b].family or abs(rows[a] - rows[b]) > 0.02 * rows[a]:
+                    continue
+                both = [k for k in by[a].keys if k in by[b].keys and k != "source_folder"]
+                varied = self.con.execute(
+                    f"SELECT {', '.join(f'count(DISTINCT {q(k)})' for k in both)} FROM {q(ds)} WHERE _part='{a}'"
+                ).fetchone()
+                both = [k for k, n in zip(both, varied) if n > 1]
+                if len(both) < 4:
+                    continue
+                cells = ", ".join(f"translate(upper({q(k)}::VARCHAR), {LOOKALIKE})" for k in both)
+                common = self.con.execute(
+                    f"SELECT coalesce(sum(least(x.n, y.n)), 0)::BIGINT FROM "
+                    f"(SELECT hash({cells}) h, count(*) n FROM {q(ds)} WHERE _part='{a}' GROUP BY 1) x JOIN "
+                    f"(SELECT hash({cells}) h, count(*) n FROM {q(ds)} WHERE _part='{b}' GROUP BY 1) y USING (h)"
+                ).fetchone()[0]
+                if common >= OVERLAP_AT * min(rows[a], rows[b]):
+                    out.append((a, b, int(common)))
+        return out
 
     def resolve(self) -> None:
         entities.resolve(self)
@@ -1154,7 +1346,9 @@ class Builder:
                 for s in self.ws.rows("SELECT * FROM sources ORDER BY id")
             ],
         )
-        for s in self.ws.rows("SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive','register')"):
+        for s in self.ws.rows(
+            "SELECT * FROM sources WHERE status NOT IN ('parsed','duplicate','archive','register','replaced')"
+        ):
             self.review(
                 "file",
                 str(s["id"]),
@@ -1166,13 +1360,17 @@ class Builder:
         self._gather_notes()
         con.execute(
             "CREATE TABLE _meta.reviews(id VARCHAR, kind VARCHAR, key VARCHAR, title VARCHAR, why VARCHAR, "
-            "recommend VARCHAR, affected BIGINT, evidence VARCHAR, options VARCHAR)"
+            "recommend VARCHAR, affected BIGINT, evidence VARCHAR, options VARCHAR, need VARCHAR)"
         )
         self.insert(
             "_meta.reviews",
             [
                 tuple(
-                    r[k] for k in ("id", "kind", "key", "title", "why", "recommend", "affected", "evidence", "options")
+                    r[k]
+                    for k in (
+                        *("id", "kind", "key", "title", "why", "recommend", "affected", "evidence", "options"),
+                        "need",
+                    )
                 )
                 for r in sorted(self.reviews.values(), key=lambda r: (r["kind"], r["key"]))
             ],
@@ -1203,7 +1401,9 @@ class Builder:
         }
 
     def _path(self, g: dict) -> str:
-        return self.ws.rows("SELECT path FROM sources WHERE sha=? AND status!='duplicate'", g["sha"])[0]["path"]
+        return self.ws.rows(
+            "SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced')", g["sha"]
+        )[0]["path"]
 
     def insert(self, table: str, rows: list[tuple]) -> None:
         if not rows:

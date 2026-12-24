@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import os
 import re
+import tempfile
 import zipfile
 from bisect import bisect_left
 from collections import Counter
@@ -50,6 +51,7 @@ class Grid:
     parent: int | None = None  # index of the parent grid
     header: list[str] | None = None  # known field names (JSON, Parquet)
     parquet_sql: str | None = None  # large files stream straight to parquet
+    hold: Any = None  # keeps a temporary folder alive until the grid is written
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -387,10 +389,40 @@ def read_pdf(path: Path, ext: str) -> list[Grid]:
         if not any(p.words for p in pages.values()):
             raise Unreadable(f"Scanned PDF ({npages} pages) without readable text", "needs_ocr")
         raise Unreadable("PDF has text but nothing laid out as a table", "needs_extraction")
+    for g in grids:
+        if edge := _page_edges(g):
+            g.meta["edge_rows"] = edge
     used = {p for g in grids for p in g.page or []}
     for g in grids:
         g.meta["pages_without_tables"] = [n for n in sorted(pages) if n not in used and pages[n].words]
     return grids
+
+
+def _page_edges(g: Grid) -> list[int]:
+    """Rows printed at the foot or head of most pages, such as "Spending over £500, page 3 of 108". They belong to the
+    paper, not to the table."""
+    pages: dict[int, list[int]] = {}
+    for i, p in enumerate(g.page or []):
+        pages.setdefault(p, []).append(i)
+    if len(pages) < 3:
+        return []
+    joined = [" ".join(c for c in r if c) for r in g.rows or []]
+    shape = lambda i: re.sub(r"\d+", "#", joined[i])
+    seen: dict[tuple[bool, str], list[int]] = {}
+    edge = set()
+    for rows in pages.values():
+        for foot, some in ((True, rows[-2:]), (False, rows[:2])):
+            for i in some:
+                seen.setdefault((foot, shape(i)), []).append(i)
+                edge.add(i)
+    inside = {shape(i) for i in range(len(joined)) if i not in edge}
+    out: set[int] = set()
+    for (foot, s), at in seen.items():
+        often = len(at) >= max(3, 0.6 * len(pages)) and s not in inside
+        # The same words at the head of every page are the column headings unless they count the pages.
+        if often and (foot or len({joined[i] for i in at}) > 0.5 * len(at)) and re.search(r"[^\W\d]", s):
+            out.update(at)
+    return sorted((g.row_no or [])[i] for i in out)
 
 
 def _ruled(found: dict[int, list[tuple[list[list], list]]]) -> list[Grid]:
@@ -481,6 +513,61 @@ def read_parquet(path: Path, ext: str) -> list[Grid]:
     return [Grid("", "parquet", parquet_sql=sql, header=names, meta={"width": len(names)})]
 
 
+def _in_tables(rows_of: Iterable[tuple[str, Any]], kind: str) -> list[Grid]:
+    from .places import snapshot
+
+    grids = []
+    for name, cur in rows_of:
+        hold = tempfile.TemporaryDirectory(prefix="peter-")
+        out = Path(hold.name) / "t.parquet"
+        snapshot(cur, out)
+        g = read_parquet(out, "parquet")[0]
+        g.sheet, g.kind, g.hold = name, kind, hold
+        grids.append(g)
+    return grids
+
+
+def read_sqlite(path: Path, ext: str) -> list[Grid]:
+    """Every table and view. The file is opened read-only and as it is, so nothing in it can run or change."""
+    import sqlite3
+
+    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    con.text_factory = lambda b: b.decode("utf-8", "replace")
+    try:
+        names = [
+            n for (n,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        ]
+        return _in_tables(
+            ((n, con.execute(f'SELECT * FROM "{n.replace(chr(34), chr(34) * 2)}"')) for n in names), "sqlite"
+        )
+    except sqlite3.DatabaseError as e:
+        raise Unreadable(f"Database file could not be read: {e}") from e
+    finally:
+        con.close()
+
+
+def read_duckdb(path: Path, ext: str) -> list[Grid]:
+    try:
+        con = duckdb.connect(str(path), read_only=True, config={"enable_external_access": False})
+    except duckdb.Error as e:
+        raise Unreadable(f"Database file could not be read: {e}") from e
+    try:
+        tables = con.execute(
+            "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' "
+            "AND table_schema NOT LIKE '\\_%' ESCAPE '\\' ORDER BY 1, 2"
+        ).fetchall()
+        esc = lambda n: '"' + n.replace('"', '""') + '"'
+        return _in_tables(
+            (
+                (t if s == "main" else f"{s}.{t}", con.cursor().execute(f"SELECT * FROM {esc(s)}.{esc(t)}"))
+                for s, t in tables
+            ),
+            "duckdb",
+        )
+    finally:
+        con.close()
+
+
 READERS = {
     **dict.fromkeys(["csv", "tsv", "txt"], read_delimited),
     **dict.fromkeys(["xlsx", "xlsm", "xls", "xlsb"], read_excel),
@@ -488,6 +575,8 @@ READERS = {
     "pdf": read_pdf,
     **dict.fromkeys(["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"], read_image),
     "parquet": read_parquet,
+    **dict.fromkeys(["sqlite", "sqlite3", "db", "db3"], read_sqlite),
+    "duckdb": read_duckdb,
 }
 MARKUP = {
     **dict.fromkeys(["html", "htm"], "read_html"),
@@ -507,6 +596,10 @@ def sniff_ext(path: Path, ext: str) -> str:
     """Files are often mislabelled: an .xls that is really CSV, HTML or XLSX."""
     with path.open("rb") as f:
         head = f.read(512)
+    if head.startswith(b"SQLite format 3\0"):
+        return "sqlite"
+    if head[8:12] == b"DUCK":
+        return "duckdb"
     if head.startswith(b"%PDF"):
         return "pdf"
     if head.startswith(b"PK\x03\x04") and ext in ("xls", "csv", "txt", "xlsx"):

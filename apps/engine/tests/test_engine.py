@@ -250,6 +250,67 @@ def test_sheet_printed_in_strips_is_one_table(tmp_path):
     assert g.rows == [[*a, *b, "Note" if n == 0 else f"n{n - 1}"] for n, (a, b) in enumerate(zip(left, right))]
 
 
+def test_renamed_headings_same_publisher(tmp_path):
+    body = lambda m, n: "".join(
+        f"{('Roads', 'Parks')[i % 2]},{('Hire', 'Fuel', 'Tools')[i % 3]},{i % 9 + 1:02}/{m:02}/2010,Firm {i},{i}.50\n"
+        for i in range(n)
+    )
+    old, new = (
+        "Department,Group Description,Paid Date,Supplier Name,Total\n",
+        "Service,Category,Date Paid,Supplier Name,Grand Total\n",
+    )
+    ws, con = quick(
+        tmp_path, {"council/list April 2010.csv": old + body(4, 40), "council/May2010.csv": new + body(5, 40)}
+    )
+    assert con.execute(f"SELECT count(*), count(DISTINCT _file), sum(amount), min(payment_date), max(payment_date) FROM {only(con)}").fetchone() == (
+        80, 2, Decimal(1600), date(2010, 4, 1), date(2010, 5, 9),
+    )  # fmt: skip
+    assert {r["need"] for r in query.reviews(ws)} <= {"", "undo"}
+    # The same change with other values underneath is only suggested.
+    _, con = quick(
+        tmp_path / "b",
+        {
+            "council/a.csv": old + body(4, 40),
+            "council/b.csv": new + body(5, 40).replace("Roads", "R1").replace("Parks", "R2"),
+        },
+    )
+    assert not con.execute("SELECT 1 FROM _meta.reviews WHERE kind='same_layout'").fetchall()
+
+
+def test_pdf_twin_with_broken_headings_and_page_feet(tmp_path):
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+
+    rows = [(f"Firm {i}", f"Dept {i % 4}", f"T{i:05}", f"{i % 28 + 1:02}/03/2026", f"{i * 3}.25") for i in range(100)]
+    (tmp_path / "in/x").mkdir(parents=True)
+    head = "Body,Supplier Name,Department,Transaction Number,Payment Date,Net Amount\n"
+    (tmp_path / "in/x/march.csv").write_text(head + "".join(f"http://id/7,{','.join(r)}\n" for r in rows))
+    c = canvas.Canvas(str(tmp_path / "in/x/march.pdf"), pagesize=landscape(A4))
+    for p in range(4):
+        c.setFont("Helvetica", 8)
+        for n, r in enumerate(
+            [
+                ("Supplier Name", "Department", "TransactionN umber", "Payment Date", "Net Amount"),
+                *rows[p * 25 : p * 25 + 25],
+            ]
+        ):
+            for x, v in zip((40, 200, 340, 500, 640), r):
+                c.drawString(x, 540 - 15 * n, v)
+        c.drawString(40, 60, "Payments to suppliers")
+        c.drawString(640, 60, f"{p + 1} of 4")
+        c.showPage()
+    c.save()
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "in")
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute(f"SELECT count(*), sum(net_amount) FROM {only(con)}").fetchone() == (100, Decimal("14875"))
+    assert [r["title"] for r in query.reviews(ws) if r["kind"] == "copies"] and not [
+        r for r in query.reviews(ws) if r["need"] in ("now", "later")
+    ]
+    assert con.execute("SELECT count(*) FROM _meta.rejected_rows WHERE reason='page_edge'").fetchone()[0] == 4
+
+
 def test_every_export_reads_back_the_same(tmp_path, monkeypatch):
     rows = "Ref,Name,Note,Amount,Date\n" + "".join(
         f'A{i},"Firm ""{i}"", Ltd","{note}",{i}.25,2026-03-{i + 1:02}\n'

@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, build, export, query, web
+from . import agent, build, export, places, query, web
 from .store import Workspace, now
 
 LOCAL = {"localhost", "127.0.0.1", "[::1]", "testserver"}
@@ -29,6 +29,13 @@ class Path_(BaseModel):
 class Page(BaseModel):
     url: str
     pages: int = 1
+
+
+class Place(BaseModel):
+    name: str
+    kind: str = ""
+    spec: dict[str, Any] = {}
+    secret: str = ""  # used for one sync and not kept
 
 
 class Decision(BaseModel):
@@ -168,6 +175,23 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
     @app.post("/api/add/web")
     def add_web(p: Page):
         return ok(web.add(ws, p.url, max(1, p.pages)))
+
+    @app.get("/api/places")
+    def list_places():
+        return ok(places.listing(ws))
+
+    @app.post("/api/places")
+    def add_place(p: Place):
+        return ok(places.add(ws, p.name, p.kind, p.spec))
+
+    @app.post("/api/places/sync")
+    def sync_place(p: Place):
+        return ok(places.sync(ws, p.name, p.secret))
+
+    @app.post("/api/places/forget")
+    def forget_place(p: Place):
+        places.forget(ws, p.name)
+        return ok({"ok": True})
 
     @app.post("/api/upload")
     def upload(files: list[UploadFile]):
