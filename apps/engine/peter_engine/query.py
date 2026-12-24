@@ -151,6 +151,9 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
         "picture": bool(_box(ws, part["grid"], r["_row"])),
         "table": table,
         "context": part["context"],
+        "comments": [
+            {"cell": c, "text": t} for row, c, t in _meta(ws, part["grid"]).get("comments", []) if row == r["_row"]
+        ],
         "values": [
             {
                 "column": m["target_column"],

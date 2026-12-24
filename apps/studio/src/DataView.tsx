@@ -165,6 +165,7 @@ function TracePanel({ version, table, id, onClose }: { version: string; table: s
           <tbody>{t.data.values.map((v) => (
             <tr key={v.column}><td>{v.column}<small>{v.source_column}{v.cell ? ` (${v.cell})` : ''}</small></td><td>{v.source_value ?? <i>empty</i>}</td>
               <td>{v.sure != null && <span className="warn">read with {Math.round(v.sure * 100)}% certainty </span>}{v.invalid ? <span className="warn">did not convert</span> : v.value == null ? <i>empty</i> : String(v.value)}</td></tr>))}</tbody></table>
+        {t.data.comments.map((c) => <p key={c.cell}><b>Comment on {c.cell}</b><br />{c.text}</p>)}
       </>}
     </aside>
   );

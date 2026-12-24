@@ -19,7 +19,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import changes, contracts, entities, intake, quality, readers, regions, register, semantics, typing_
+from . import changes, contracts, entities, intake, personal, quality, readers, regions, register, semantics, typing_
 from .store import Workspace, now
 from .typing_ import MACROS, SAMPLE, Kind, cast_sql, combine, decide, profile, profile_many
 
@@ -50,6 +50,7 @@ GATHERED = {  # note kinds that can occur once per name or file -> title when th
     "uneven_rows": "Some lines are too short in {n} files",
     "formula_errors": "Failed formulas in {n} sheets",
     "uncached_formulas": "Formulas without saved results in {n} files",
+    "personal": "{n} tables may hold personal information",
     "beside_table": "Text beside a table in {n} places",
     "orphans": "{n} links have rows without a match",
 }
@@ -173,6 +174,7 @@ class Builder:
         self.unplaced: list[dict] = []
         self.links: list[tuple] = []
         self.copies: list[tuple[Part, Part, int]] = []
+        self.comments: list[tuple[str, str, str, str]] = []
         self.auto_pages: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
     def review(
@@ -295,6 +297,7 @@ class Builder:
                     "Correct the workbook if those values matter.",
                     meta["error_cells"],
                 )
+            self.comments += [(src["path"], g["sheet"], cell, said) for _, cell, said in meta.get("comments", [])]
             if meta.get("undecodable_rows"):
                 self.review(
                     "encoding",
@@ -1554,6 +1557,7 @@ class Builder:
 
     def check(self) -> None:
         quality.check(self)
+        personal.check(self)
         contracts.repeated(self)
 
     # ---- 9. the user's own final format --------------------------------------
@@ -1664,7 +1668,9 @@ class Builder:
                     raise AccountingError(f"{grids[lost[0]]['where']}: {lost[1]} source rows unaccounted for")
         con.execute("DROP TABLE _t_seen")
 
-        con.execute(
+        con.execute("CREATE TABLE _meta.comments(file VARCHAR, sheet VARCHAR, cell VARCHAR, comment VARCHAR)")
+        self.insert("_meta.comments", self.comments)
+        self.con.execute(
             "CREATE TABLE _meta.parts(part VARCHAR, file VARCHAR, sheet VARCHAR, kind VARCHAR, dataset "
             "VARCHAR, layout VARCHAR, header_row BIGINT, first_row BIGINT, last_row BIGINT, records BIGINT, "
             "loaded BIGINT, held BIGINT, row_counts VARCHAR, context VARCHAR, grid VARCHAR)"

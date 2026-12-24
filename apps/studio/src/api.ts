@@ -49,7 +49,7 @@ export type Row = Record<string, string | number | boolean | null>;
 export type Page = { total: number; offset: number; rows: Row[] };
 export type Filter = { column: string; op: string; value: string };
 export type Trace = {
-  file: string; sheet: string; row: number; page: number | null; picture: boolean; context: string;
+  file: string; sheet: string; row: number; page: number | null; picture: boolean; context: string; comments: { cell: string; text: string }[];
   values: { column: string; value: unknown; source_column: string; source_value: string | null; cell: string | null; how: string; format: string; invalid: boolean; sure: number | null }[];
 };
 

@@ -13,7 +13,7 @@ from typing import Any
 import anthropic
 from anthropic import beta_tool
 
-from . import compatible, query, web
+from . import compatible, personal, query, web
 from .store import Workspace
 
 MODEL = "claude-opus-5-6"
@@ -38,7 +38,7 @@ figure, and say what is missing or uncertain."""
 
 
 def _clip(v: Any) -> str:
-    s = json.dumps(v, default=str, ensure_ascii=False)
+    s = personal.hide(json.dumps(v, default=str, ensure_ascii=False))
     return s if len(s) <= MAX_CHARS else s[:MAX_CHARS] + "… [cut off: narrow the request to see the rest]"
 
 

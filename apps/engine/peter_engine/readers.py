@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import multiprocessing
 import os
+import posixpath
 import re
 import struct
 import tempfile
@@ -209,7 +210,14 @@ def _xlsx_facts(path: Path) -> tuple[dict[str, dict], dict]:
         for s in ET.fromstring(z.read("xl/workbook.xml")).iterfind(".//m:sheet", NS):
             target = rels.get(s.get(RID), "").lstrip("/")
             target = target if target.startswith("xl/") else f"xl/{target}"
-            facts = {"formulas": 0, "uncached_formulas": 0, "hidden_rows": [], "sum_rows": [], "errors": []}
+            facts = {
+                "comments": _comments(z, names, target),
+                "formulas": 0,
+                "uncached_formulas": 0,
+                "hidden_rows": [],
+                "sum_rows": [],
+                "errors": [],
+            }
             sheets[s.get("name", "")] = facts
             if target not in names:
                 continue
@@ -247,6 +255,25 @@ def _xlsx_facts(path: Path) -> tuple[dict[str, dict], dict]:
                     el.clear()
             facts["sum_rows"] = sorted(set(facts["sum_rows"]))
     return sheets, book
+
+
+def _comments(z: zipfile.ZipFile, names: set[str], sheet: str) -> list[list]:
+    """Notes pinned to cells, as [row, cell, text]. A reply thread is also stored as a plain note, which is skipped."""
+    rels = f"{posixpath.dirname(sheet)}/_rels/{posixpath.basename(sheet)}.rels"
+    if rels not in names:
+        return []
+    notes: dict[str, list[str]] = {}
+    for r in ET.fromstring(z.read(rels)):
+        part = posixpath.normpath(posixpath.join(posixpath.dirname(sheet), r.get("Target", ""))).lstrip("/")
+        kind = r.get("Type", "").rsplit("/", 1)[-1]
+        if kind not in ("comments", "threadedComment") or part not in names or z.getinfo(part).file_size > UNPACKED:
+            continue
+        for el in ET.fromstring(z.read(part)).iter():
+            tag = el.tag.rsplit("}", 1)[-1]
+            said = "".join(t.text or "" for t in el.iter() if t.tag.rsplit("}", 1)[-1] in ("t", "text")).strip()
+            if tag in ("comment", "threadedComment") and el.get("ref") and said and "[Threaded comment]" not in said:
+                notes.setdefault(el.get("ref"), []).append(said)
+    return [[int(re.sub(r"\D", "", ref) or 0), ref, "\n".join(said)] for ref, said in notes.items()]
 
 
 def _zipped(path: Path) -> bool:

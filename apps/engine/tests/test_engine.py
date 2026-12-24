@@ -1421,3 +1421,46 @@ def test_files_that_only_their_names_tell_apart(tmp_path):
     assert got.fetchall() == [("ftse", 28, 201.5), ("nasdaq", 28, 101.5)]
     q = "SELECT calling_code FROM countries WHERE country = 'Kazakhstan'"
     assert con.execute(q).fetchone() == ("76,77",)
+
+
+def test_personal_information_is_pointed_out_and_kept_from_the_assistant(tmp_path):
+    from peter_engine import agent, personal
+
+    def card(n):
+        return next(c for d in range(10) if personal.luhn(c := f"453201511283{n:03}{d}"))
+
+    lines = ["Staff no,Contact,Card,DOB,Order no,Score"]
+    for i in range(40):
+        dob, order = f"19{50 + i}-02-03", 4000000000000000 + i * 7919
+        lines.append(f"S{i:03},person{i}@example.org,{card(i)},{dob},{order},{i * 3}")
+    (tmp_path / "staff.csv").write_text("\n".join(lines))
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "staff.csv")
+    build.update(ws)
+    con = query.connect(ws)
+    by = dict(con.execute("SELECT kind, seen_in FROM _meta.personal").fetchall())
+    assert by == {"email address": "values", "payment card number": "values", "date of birth": "heading"}
+    assert con.execute("SELECT count(*) FROM _meta.reviews WHERE kind='personal' AND need=''").fetchone() == (1,)
+    con.close()
+    sql = next(t for t in agent.tools(ws) if t.name == "run_sql")
+    seen = sql.call({"sql": "SELECT * EXCLUDE (_id) FROM staff"})
+    assert card(3) not in seen and "[card number hidden]" in seen and "person3@example.org" in seen
+
+
+def test_comments_on_cells_are_kept(tmp_path):
+    from openpyxl import Workbook
+    from openpyxl.comments import Comment
+
+    wb = Workbook()
+    s = wb.active
+    for r in [["Item", "Price"], *[[f"Item {i}", i * 10] for i in range(1, 9)]]:
+        s.append(r)
+    s["B4"].comment = Comment("Price agreed by phone", "Buyer")
+    wb.save(tmp_path / "prices.xlsx")
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "prices.xlsx")
+    build.update(ws)
+    con = query.connect(ws)
+    assert con.execute("SELECT cell, comment FROM _meta.comments").fetchall() == [("B4", "Price agreed by phone")]
+    row = con.execute("SELECT _id FROM prices WHERE _row=4").fetchone()[0]
+    assert query.trace(ws, con, "prices", row)["comments"] == [{"cell": "B4", "text": "Price agreed by phone"}]
