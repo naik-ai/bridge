@@ -752,6 +752,56 @@ def test_uneven_large_csv_is_read_without_loading_it(tmp_path, monkeypatch):
     assert con.execute("SELECT count(*), sum(ref)::INT FROM short WHERE town IS NOT NULL").fetchone() == (801, 159609)
 
 
+def test_contract_notices_link_buyers_suppliers_and_payments(tmp_path):
+    def notice(i, supplier, number, awards=1):
+        award = {
+            "date": "2025-01-01T00:00:00Z",
+            "value": {"amount": 1000.5 * i, "currency": "GBP"},
+            "suppliers": [{"id": "S1", "name": supplier}],
+            "documents": [{"id": "1", "url": f"https://example.org/{i}"}],
+            "contractPeriod": {"startDate": "2025-01-01T00:00:00Z", "endDate": "2025-12-31T00:00:00Z"},
+        }
+        party = {"id": "S1", "name": supplier, "identifier": {"id": number, "scheme": "GB-COH"}}
+        return {
+            "ocid": f"ocds-{i}",
+            "buyer": {"id": "B1", "name": "Alder District Council"},
+            "tender": {"title": f"Job {i}", "documents": [{"id": "9", "url": "https://example.org/t"}]},
+            "awards": [{**award, "id": f"{i}-{k}"} for k in range(awards)],
+            "parties": [{"id": "B1", "name": "Alder District Council"}, party],
+        }
+
+    # "S1" means another company in every notice, so the id alone would mislead.
+    notices = [
+        notice(1, "Acorn Ltd", "01000001"),
+        notice(2, "Birch Ltd", "01000002", 2),
+        notice(3, "Cedar Ltd", "01000003"),
+    ]
+    pay = "Supplier,Department,Payment Date,Amount\n" + "".join(
+        f"{n},Roads,{d}/{m}/2025,{a}\n"
+        for n, d, m, a in [("Acorn Limited", 15, "02", 10), ("ACORN LTD", 16, "03", 20), ("Dogwood Ltd", 17, "03", 5)]
+    )
+    ws, con = quick(
+        tmp_path, {"cf/2025.json": json.dumps(notices), "alder/pay.csv": pay + "Birch Ltd,Roads,20/01/2024,7\n"}
+    )
+    tables = {t for (t,) in con.execute("SELECT DISTINCT dataset FROM _meta.columns").fetchall()}
+    assert {"notices", "awards", "suppliers", "parties", "awards_documents", "tender_documents"} <= tables
+    got = con.execute("""SELECT n.ocid, s.name, o.company_number, b.name FROM suppliers s JOIN awards a ON a._id=s._parent_id
+        JOIN notices n ON n._id=a._parent_id JOIN organisations o ON o.org_id=s.supplier_org_id
+        JOIN organisations b ON b.org_id=n.buyer_org_id ORDER BY 1, a.id""").fetchall()
+    council = "Alder District Council"
+    assert got == [("ocds-1", "Acorn Ltd", "01000001", council), *[("ocds-2", "Birch Ltd", "01000002", council)] * 2,
+                   ("ocds-3", "Cedar Ltd", "01000003", council)]  # fmt: skip
+    leads = con.execute(
+        "SELECT notice, buyer, payments, paid::INT, contracts_it_could_be FROM possible_payment_contracts"
+    )
+    assert leads.fetchall() == [("ocds-1", council, 2, 30, 1)]  # Birch was paid before its contract began
+    (note,) = [r for r in query.reviews(ws) if r["kind"] == "repeated_children"]
+    assert note["title"].startswith("1 rows in awards") and "2,001" in note["why"]
+    con.close()
+    first = ws.latest_build()["summary"]["content_hash"]
+    assert build.update(ws)["content_hash"] == first
+
+
 def test_register_names_settle_who_is_who(tmp_path, monkeypatch):
     from peter_engine import register
 

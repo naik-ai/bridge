@@ -18,15 +18,28 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import entities, quality, readers, regions, register, semantics, typing_
+from . import contracts, entities, quality, readers, regions, register, semantics, typing_
 from .store import Workspace, now
 from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
 
 MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
 
-RESERVED = ("organisations", "organisation_names", "registered_companies")
+RESERVED = ("organisations", "organisation_names", "registered_companies", "possible_payment_contracts")
 NESTED = ("json", "xml", "avro", "sql")  # each list or table inside the file has its own meaning
+GATHERED = {  # note kinds that can occur once per name or file -> title when there are many
+    "org_ambiguous": "{n} names are used with several company numbers",
+    "registry_ambiguous": "{n} names fit several registered companies",
+    "encoding": "Unreadable characters in {n} files",
+    "missing_period": "Missing months in {n} places",
+    "invalid": "Values in {n} columns did not convert",
+    "pdf_pages": "Pages without tables in {n} PDF files",
+    "file": "{n} files were not loaded",
+    "uneven_rows": "Some lines are too short in {n} files",
+    "uncached_formulas": "Formulas without saved results in {n} files",
+    "beside_table": "Text beside a table in {n} places",
+    "orphans": "{n} links have rows without a match",
+}
 
 
 class AccountingError(RuntimeError):
@@ -139,6 +152,7 @@ class Builder:
         self.parts: list[Part] = []
         self.reviews: dict[str, dict] = {}
         self.unplaced: list[dict] = []
+        self.links: list[tuple] = []
         self.copies: list[tuple[Part, Part, int]] = []
         self.auto_pages: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
@@ -505,16 +519,25 @@ class Builder:
             ).fetchall()
         }
         self.folders: set[str] = set()  # tables that mix publishers, so each row says which folder it came from
+        lists = Counter(
+            s.split(".")[-1] for s in {p.grid["sheet"] or "" for p in self.parts if p.grid["kind"] in NESTED}
+        )
         for lead, fs in groups.items():
             self._same_spelling([fams[f] for f in fs])
             parts = [p for f in fs for p in fams[f]]
             hints = []
             for p in parts:
                 if p.grid["kind"] in NESTED and p.grid["sheet"]:
-                    hints.append(p.grid["sheet"].split(".")[-1])
+                    last = p.grid["sheet"].split(".")[-1]
+                    alone = lists[last] == 1
+                    hints.append(last if alone else p.grid["sheet"].replace(".", "_"))
+                elif p.grid["kind"] in NESTED and "ocid" in p.keys:
+                    hints.append("notices")  # Open Contracting data: one record per procurement
                 else:
-                    full = Path(p.source["path"].split("!")[-1])
-                    options = [full.stem, p.grid["sheet"] or "", full.parent.name]
+                    outer, *_, inner = p.source["path"].split("!") * 2
+                    full, outer = Path(inner), Path(outer)
+                    options = [full.stem, p.grid["sheet"] or "", full.parent.name, outer.name.split(".")[0]]
+                    options.append(outer.parent.name)
                     hints.append(next((o for o in options if semantics.dataset_name([o], "")), ""))
             name = semantics.slug(semantics.dataset_name(hints, "dataset"), "dataset")
             if means[lead]:
@@ -534,6 +557,28 @@ class Builder:
             if means[lead] and len({_folder(p) for p in parts}) > 1 and "source_folder" not in parts[0].keys:
                 self.folders.add(name)
         self._equivalents()
+
+    def _gather_notes(self) -> None:
+        """Many notes of one kind read as one note that lists every case."""
+        kinds: dict[str, list[dict]] = defaultdict(list)
+        for r in self.reviews.values():
+            if r["options"] == "[]":
+                kinds[r["kind"]].append(r)
+        for kind, rs in kinds.items():
+            if len(rs) <= 5 or kind not in GATHERED:
+                continue
+            gone = {id(r) for r in rs}
+            self.reviews = {k: v for k, v in self.reviews.items() if id(v) not in gone}
+            rs.sort(key=lambda r: (-r["affected"], r["title"]))
+            self.review(
+                kind,
+                "all",
+                GATHERED[kind].format(n=f"{len(rs):,}"),
+                rs[0]["why"],
+                rs[0]["recommend"],
+                sum(r["affected"] for r in rs),
+                [r["title"] for r in rs],
+            )
 
     def _explain_kind(self, lead: str, joined: list, members: list[str], fams: dict) -> None:
         """Layouts put together for what a row means, not for matching names: say why, and allow taking one out."""
@@ -927,12 +972,14 @@ class Builder:
 
     def resolve(self) -> None:
         entities.resolve(self)
+        contracts.payments(self)
 
     def relate(self) -> None:
         entities.relationships(self)
 
     def check(self) -> None:
         quality.check(self)
+        contracts.repeated(self)
 
     # ---- 9. the user's own final format --------------------------------------
     def outputs(self) -> None:
@@ -1088,6 +1135,7 @@ class Builder:
                 "Convert or replace the file if its contents matter.",
                 1,
             )
+        self._gather_notes()
         con.execute(
             "CREATE TABLE _meta.reviews(id VARCHAR, kind VARCHAR, key VARCHAR, title VARCHAR, why VARCHAR, "
             "recommend VARCHAR, affected BIGINT, evidence VARCHAR, options VARCHAR)"

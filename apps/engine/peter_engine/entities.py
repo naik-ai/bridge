@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz, process
 
-from . import readers, register
+from . import contracts, readers, register
 from .semantics import CONCEPTS, ORG_NORM, ORG_SUFFIX, org_core
 
 if TYPE_CHECKING:
@@ -52,12 +52,17 @@ def resolve(b: Builder) -> None:
     con = b.con
     norm = lambda x: ORG_NORM.format(x=x)
     uses, registries = [], []
+    linked = contracts.scoped(b)
     for ds, cols in b.columns.items():
+        num = _number_sql(b, ds)
+        named = [c for c in cols if contracts.ORG_FIELD.search(c) and c not in ORG_COLUMNS]
+        if contracts.org_list(b, ds):
+            named.append("name")
+        uses += [(ds, c, num if c == "name" else None) for c in named if (ds, c) not in linked and cols[c] == "VARCHAR"]
         for c in cols:
             if c not in ORG_COLUMNS or cols[c] != "VARCHAR":
                 continue
-            num = "company_number" if "company_number" in cols else None
-            if num and c == "company_name":
+            if num and "company_number" in cols and c == "company_name":
                 n, d, nn = con.execute(
                     f"SELECT count(*), count(DISTINCT company_number), count(company_number) FROM {q(ds)}"
                 ).fetchone()
@@ -68,10 +73,9 @@ def resolve(b: Builder) -> None:
     b.registries = registries
     if not uses:
         return
-    number = lambda num: f"CASE WHEN {BAD_NUMBERS.format(n=num)} THEN NULL ELSE upper(trim({num}::VARCHAR)) END"
     selects = " UNION ALL ".join(
-        f"SELECT {q(c)} AS name, {number(num) if num else 'NULL'} AS number, {folder_sql('_file')} AS folder "
-        f"FROM {q(ds)} WHERE {q(c)} IS NOT NULL"
+        f"SELECT {q(c)} AS name, {num or 'NULL'} AS number, {folder_sql('_file')} AS folder "
+        f"FROM {q(ds)} t WHERE {q(c)} IS NOT NULL"
         for ds, c, num in uses
     )
     con.execute(
@@ -232,13 +236,18 @@ def resolve(b: Builder) -> None:
         ],
     )
     for ds, c, num in uses:
-        key = f"{c.removesuffix('_name')}_org_id"
+        key = contracts.org_key(b, ds, c)
         con.execute(f"ALTER TABLE {q(ds)} ADD COLUMN {q(key)} VARCHAR")
         con.execute(
             f"UPDATE {q(ds)} t SET {q(key)} = o.org_id FROM organisation_names o WHERE o.name = t.{q(c)} "
-            f"AND o.company_number IS NOT DISTINCT FROM {number('t.' + num) if num else 'NULL'} "
+            f"AND o.company_number IS NOT DISTINCT FROM {num or 'NULL::VARCHAR'} "
             f"AND (o.publisher IS NULL OR o.publisher = {folder_sql('t._file')})"
         )
+        b.columns[ds][key] = "VARCHAR"
+    for (ds, c), (home, link) in linked.items():
+        key, theirs = contracts.org_key(b, ds, c), contracts.org_key(b, home, "name")
+        con.execute(f"ALTER TABLE {q(ds)} ADD COLUMN {q(key)} VARCHAR")
+        con.execute(f"UPDATE {q(ds)} t SET {q(key)} = p.{q(theirs)} FROM {q(home)} p WHERE p._id = t.{q(link)}")
         b.columns[ds][key] = "VARCHAR"
     if known:
         path = readers.sql_str(str(register.path(b.ws)))
@@ -251,6 +260,22 @@ def resolve(b: Builder) -> None:
         con.execute("DETACH reg")
     for r in registries:
         _registry(b, r, norm)
+
+
+def _number_sql(b: Builder, ds: str) -> str | None:
+    """Where this table keeps a company number: its own column, or an identifier marked as one."""
+    from .build import q
+
+    cols = b.columns[ds]
+    if "company_number" in cols:
+        n, only = "t.company_number", "true"
+    elif {"identifier_id", "identifier_scheme"} <= cols.keys():
+        n, only = "t.identifier_id", f"t.identifier_scheme = '{contracts.COMPANY_SCHEME}'"
+        if not b.con.execute(f"SELECT count(*) FROM {q(ds)} t WHERE {only}").fetchone()[0]:
+            return None
+    else:
+        return None
+    return f"CASE WHEN NOT coalesce({only}, false) OR {BAD_NUMBERS.format(n=n)} THEN NULL ELSE upper(trim({n}::VARCHAR)) END"
 
 
 def _number(root: tuple, up: dict, find) -> str | None:
@@ -311,14 +336,9 @@ def _same_code(b, uses, spot, where, clean, join, distinct, find, known) -> None
 
     for ds, c, num in uses:
         for code in [x for x in b.columns[ds] if CODES.match(x)]:
-            n = (
-                f"CASE WHEN {BAD_NUMBERS.format(n=num)} THEN NULL ELSE upper(trim({num}::VARCHAR)) END"
-                if num
-                else "NULL"
-            )
             rows = b.con.execute(
                 f"SELECT f, code, list(DISTINCT {{'name': name, 'num': num}}) FROM (SELECT {folder_sql('_file')} AS f, "
-                f"{q(code)}::VARCHAR AS code, {q(c)} AS name, {n} AS num FROM {q(ds)}) "
+                f"{q(code)}::VARCHAR AS code, {q(c)} AS name, {num or 'NULL'} AS num FROM {q(ds)} t) "
                 "WHERE code IS NOT NULL AND name IS NOT NULL GROUP BY 1, 2 HAVING count(DISTINCT name) BETWEEN 2 AND 50 "
                 "ORDER BY 1, 2"
             ).fetchall()
@@ -497,9 +517,11 @@ def relationships(b: Builder) -> None:
             if c.endswith("_org_id"):
                 rel.append((ds, c, "organisations", "org_id", 1.0, 0, "explicit", "Organisation resolution"))
 
+    rel += [(*link[:4], 1.0, 0, "explicit", link[4]) for link in b.links]
+
     stats: dict[tuple[str, str], tuple] = {}
     for ds, cols in b.columns.items():
-        usable = [c for c, t in cols.items() if t in ("VARCHAR", "BIGINT") and not c.endswith("_org_id")]
+        usable = [c for c, t in cols.items() if t in ("VARCHAR", "BIGINT") and not c.endswith(("_org_id", "party_id"))]
         if not usable:
             continue
         row = con.execute(
