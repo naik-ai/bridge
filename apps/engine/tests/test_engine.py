@@ -185,7 +185,7 @@ def test_every_status_is_visible(corpus):
     ws, key = corpus
     got = {r["path"].removeprefix("files/"): r["status"] for r in ws.rows("SELECT * FROM sources")}
     assert "pending" not in got.values()
-    for f in ("misc/broken.xlsx", "misc/photo.png", "misc/empty.csv"):
+    for f in ("misc/broken.xlsx", "misc/photo.png", "misc/plan.dwg", "misc/empty.csv"):
         assert got[f] == key["statuses"][f]
 
 
@@ -839,3 +839,66 @@ def test_register_names_settle_who_is_who(tmp_path, monkeypatch):
     assert got["Cedar Care"] == (None, "01000005")
     assert "Redacted" not in got and "REDACTED PERSONAL DATA" not in got
     assert con.execute("SELECT count(*) FROM registered_companies").fetchone()[0] >= 4
+
+
+def unruled(pages: int) -> tuple[bytes, list[list[str]]]:
+    """A payments list set out by position only, with a stacked heading and a supplier that touches the next column."""
+    import io
+
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+
+    out, want = io.BytesIO(), []
+    c = canvas.Canvas(out, pagesize=landscape(A4))
+    names = ["Harbour Lane Dairy Ltd", "Northgate Supplies", "Ash and Elm Joinery", "Weir Street Garage Limited"]
+    n = 0
+    for _ in range(pages):
+        y = 540
+        c.setFont("Helvetica", 9)
+        for x, t in ((40, "Supplier"), (166, "Reference"), (240, "Date"), (400, "Service")):
+            c.drawString(x, y, t)
+        c.drawRightString(370, y + 8, "Amount")
+        c.drawRightString(370, y - 2, "(net)")
+        y -= 28
+        for _ in range(24):
+            row = [
+                names[n % 4],
+                str(7000100 + n),
+                f"{n % 28 + 1:02}/03/2026",
+                f"{1200 + n * 37.5:,.2f}",
+                "Repairs to roads",
+            ]
+            for x, t in ((40, row[0]), (166, row[1]), (240, row[2]), (400, row[4])):
+                c.drawString(x, y, t)
+            c.drawRightString(370, y, row[3])
+            want.append(row)
+            y -= 18
+            n += 1
+        c.showPage()
+    c.save()
+    return out.getvalue(), want
+
+
+def test_pdf_without_lines_and_its_evidence(tmp_path):
+    body, want = unruled(3)
+    ws, con = quick(tmp_path, {"list.pdf": body})
+    t = only(con)
+    got = con.execute(f'SELECT supplier_name, net_amount FROM "{t}" ORDER BY _row').fetchall()
+    assert [(s, f"{a:,.2f}") for s, a in got] == [(r[0], r[3]) for r in want]
+    row = con.execute(f'SELECT _id FROM "{t}" WHERE _page=2 LIMIT 1').fetchone()[0]
+    c = TestClient(create(ws.root))
+    assert c.get(f"/api/trace/{t}/{row}").json()["picture"]
+    pic = c.get(f"/api/evidence/{t}/{row}")
+    assert pic.headers["content-type"] == "image/png" and pic.content[:4] == b"\x89PNG"
+    assert c.get(f"/api/evidence/{t}/nothing").status_code == 404
+
+
+def test_scan_lying_on_its_side(tmp_path):
+    from peter_engine import layout, readers
+
+    body, want = unruled(1)
+    (tmp_path / "a.pdf").write_bytes(body)
+    layout.pdf_picture(tmp_path / "a.pdf", 1).rotate(90, expand=True).save(tmp_path / "a.png")
+    (g,) = readers.read_image(tmp_path / "a.png", "png")
+    assert [r for r in g.rows if r[1] and r[1].isdigit()] == want
+    assert g.meta["turned"][1] % 360 == pytest.approx(270, abs=0.5) and g.meta["ocr_mean"] > 0.9

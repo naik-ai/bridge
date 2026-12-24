@@ -142,11 +142,13 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
         ).fetchall()
     }
     sheet = part["kind"] == "excel"
+    unsure = {c: s for i, c, s in _meta(ws, part["grid"]).get("unsure", []) if i == r["_row"]}
     return {
         "file": r["_file"],
         "sheet": r["_sheet"],
         "row": r["_row"],
         "page": r["_page"],
+        "picture": bool(_box(ws, part["grid"], r["_row"])),
         "table": table,
         "context": part["context"],
         "values": [
@@ -157,12 +159,69 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
                 "source_value": raw.get(f"c{m['grid_column']}"),
                 "cell": f"{_letter(m['grid_column'])}{r['_row']}" if sheet else None,
                 "how": m["how"],
+                "sure": unsure.get(m["grid_column"]),
                 "format": m["format"],
                 "invalid": m["target_column"] in invalid,
             }
             for m in maps
         ],
     }
+
+
+def _meta(ws: Workspace, grid: str) -> dict:
+    return json.loads(ws.rows("SELECT meta FROM grids WHERE id=?", grid)[0]["meta"])
+
+
+def _box(ws: Workspace, grid: str, row: int) -> list[float] | None:
+    boxes = _meta(ws, grid).get("boxes") or []
+    return boxes[row - 1] if row <= len(boxes) else None
+
+
+def evidence(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str) -> bytes:
+    """The page a record came from, as a picture with the record's line marked."""
+    import io
+
+    from PIL import Image, ImageDraw, ImageOps
+
+    from . import layout
+
+    if table not in {t["name"] for t in tables(con)}:
+        raise KeyError(table)
+    made = [
+        t for (t,) in con.execute("SELECT DISTINCT source_table FROM _meta.outputs WHERE name=?", [table]).fetchall()
+    ]
+    for name in made or [table]:
+        got = con.execute(f"SELECT _part, _row, _page FROM {q(name)} WHERE _id=?", [row_id]).fetchone()
+        if got:
+            break
+    else:
+        raise KeyError(row_id)
+    part, row, page = got
+    grid = con.execute("SELECT grid FROM _meta.parts WHERE part=?", [part]).fetchone()[0]
+    box = _box(ws, grid, row)
+    if box is None:
+        raise KeyError("This record did not come from a page")
+    src = ws.rows("SELECT g.sha, g.kind FROM grids g WHERE g.id=?", grid)[0]
+    if src["kind"] == "image":
+        with Image.open(ws.blob(src["sha"])) as im:
+            im.seek(page - 1)
+            img = ImageOps.exif_transpose(im.copy()).convert("RGB")
+    else:
+        img = layout.pdf_picture(ws.blob(src["sha"]), page, 130).convert("RGB")
+    turned = _meta(ws, grid).get("turned", {}).get(str(page))
+    if turned:
+        img = img.rotate(turned, expand=True, fillcolor="white", resample=Image.Resampling.BICUBIC)
+    img.thumbnail((2400, 2400))
+    w, h = img.size
+    pad = 0.003
+    x0, y0, x1, y1 = (box[0] - pad) * w, (box[1] - pad) * h, (box[2] + pad) * w, (box[3] + pad) * h
+    veil = Image.new("L", img.size, 90)
+    ImageDraw.Draw(veil).rectangle((x0, y0, x1, y1), fill=0)
+    img.paste((255, 255, 255), mask=veil)
+    ImageDraw.Draw(img).rectangle((x0, y0, x1, y1), outline=(10, 10, 10), width=max(2, w // 700))
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
 
 
 def _letter(i: int) -> str:

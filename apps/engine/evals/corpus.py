@@ -219,10 +219,12 @@ def make(out: Path, seed: int = 7) -> dict:
     note("alder/archive.zip!inner.zip!spend-oct-2024.csv", r)
     put("misc/broken.xlsx", b"PK\x03\x04 this is not a workbook")
     put("misc/photo.png", b"\x89PNG\r\n\x1a\n")
+    put("misc/plan.dwg", b"AC1032\x00\x00")
     put("misc/empty.csv", b"")
     key["statuses"] = {
         "misc/broken.xlsx": "failed",
-        "misc/photo.png": "unsupported",
+        "misc/photo.png": "failed",  # a picture that is cut short; pictures themselves can be read
+        "misc/plan.dwg": "unsupported",
         "misc/empty.csv": "empty",
         "alder/copy of spend-apr-2024.csv": "duplicate",
     }

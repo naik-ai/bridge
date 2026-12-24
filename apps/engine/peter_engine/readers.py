@@ -285,40 +285,130 @@ def from_doc(doc: Any, kind: str) -> list[Grid]:
 
 # ---- PDF -------------------------------------------------------------------
 def read_pdf(path: Path, ext: str) -> list[Grid]:
+    """Ruled tables cell by cell; pages without rules by where the words sit; scanned pages by reading the picture."""
     import pdfplumber
 
-    grids: list[Grid] = []
-    chars, npages, no_table = 0, 0, []
+    from . import layout
+
+    ruled: dict[int, list[tuple[list[list], list]]] = {}
+    pages: dict[int, layout.Page] = {}
+    scans, plain = [], []
     try:
         with pdfplumber.open(path) as pdf:
+            npages = len(pdf.pages)
             for page in pdf.pages:
-                npages += 1
-                chars += len(page.chars)
-                tables = [t for t in page.extract_tables() if t and max(map(len, t)) > 1]
-                if not tables and page.chars:
-                    no_table.append(page.page_number)
-                for t in tables:
-                    rows = [[text(c.replace("\n", " ") if c else c) for c in r] for r in t]
-                    last = grids[-1] if grids else None
-                    # A table with the same width on the next page continues the previous one.
-                    if last and last.page[-1] == page.page_number - 1 and len(last.rows[0]) == len(rows[0]):
-                        start = last.row_no[-1]
-                    else:
-                        last = Grid(f"table {len(grids) + 1}", "pdf", [], [], page=[], meta={})
-                        grids.append(last)
-                        start = 0
-                    last.rows += rows
-                    last.row_no += range(start + 1, start + len(rows) + 1)
-                    last.page += [page.page_number] * len(rows)
+                no = page.page_number
+                if not page.chars:
+                    if page.images:
+                        scans.append(no)
+                    page.close()
+                    continue
+                pages[no] = layout.text_page(page)
+                found = [(t, x) for x in page.find_tables() if (t := x.extract()) and max(map(len, t)) > 1]
+                if found:
+                    w, h = float(page.width), float(page.height)
+                    ruled[no] = [
+                        (t, [[round(float(v), 4) for v in (b[0] / w, b[1] / h, b[2] / w, b[3] / h)]
+                             for b in (r.bbox for r in x.rows)])
+                        for t, x in found
+                    ]  # fmt: skip
+                elif layout.columns(layout.lines_of(pages[no])):
+                    plain.append(no)
                 page.close()
     except Exception as e:  # pdfminer raises many types on malformed input
         raise Unreadable(f"PDF could not be read: {e}") from e
-    if not chars:
-        raise Unreadable(f"Scanned PDF ({npages} pages, no text layer); needs OCR", "needs_ocr")
+    for no in scans:
+        pages[no] = layout.picture_page(layout.pdf_picture(path, no), no)
+    # One method for a run of pages: a table that loses its lines after page one is still one table.
+    if plain or scans:
+        grids = _laid_out([pages[n] for n in sorted(pages)], "pdf", scans)
+    else:
+        grids = _ruled(ruled)
     if not grids:
-        raise Unreadable("PDF has text but no ruled tables; needs document extraction", "needs_extraction")
+        if not any(p.words for p in pages.values()):
+            raise Unreadable(f"Scanned PDF ({npages} pages) without readable text", "needs_ocr")
+        raise Unreadable("PDF has text but nothing laid out as a table", "needs_extraction")
+    used = {p for g in grids for p in g.page or []}
     for g in grids:
-        g.meta["pages_without_tables"] = no_table
+        g.meta["pages_without_tables"] = [n for n in sorted(pages) if n not in used and pages[n].words]
+    return grids
+
+
+def _ruled(found: dict[int, list[tuple[list[list], list]]]) -> list[Grid]:
+    grids: list[Grid] = []
+    for no, tables in found.items():
+        for t, boxes in tables:
+            rows = [[text(c.replace("\n", " ") if c else c) for c in r] for r in t]
+            last = grids[-1] if grids else None
+            # A table with the same width on the next page continues the previous one.
+            if last and last.page[-1] == no - 1 and len(last.rows[0]) == len(rows[0]):
+                start = last.row_no[-1]
+            else:
+                last = Grid(f"table {len(grids) + 1}", "pdf", [], [], page=[], meta={"boxes": []})
+                grids.append(last)
+                start = 0
+            last.rows += rows
+            last.row_no += range(start + 1, start + len(rows) + 1)
+            last.page += [no] * len(rows)
+            last.meta["boxes"] += boxes
+    return grids
+
+
+def _laid_out(pages: list, kind: str, scans: list[int]) -> list[Grid]:
+    from . import layout
+
+    grids = []
+    for rows in layout.tables(pages):
+        read = [r for r in rows if r.page in scans]
+        unsure = [
+            [i, c, round(s, 2)]
+            for i, r in enumerate(rows, 1)
+            if r.page in scans
+            for c, s in enumerate(r.sure)
+            if s < layout.SURE and r.cells[c]
+        ]
+        meta: dict[str, Any] = {"layout": "position", "boxes": [r.box for r in rows]}
+        if read:
+            cells = [s for r in read for c, s in zip(r.cells, r.sure) if c]
+            meta |= {
+                "ocr_pages": sorted({r.page for r in read}),
+                "ocr_mean": round(sum(cells) / max(len(cells), 1), 3),
+                "unsure": unsure,
+                "turned": {p.no: p.turned for p in pages if p.turned},
+            }
+        grids.append(
+            Grid(
+                f"table {len(grids) + 1}",
+                kind,
+                [[text(c) for c in r.cells] for r in rows],
+                list(range(1, len(rows) + 1)),
+                page=[r.page for r in rows],
+                meta=meta,
+            )
+        )
+    return grids
+
+
+def read_image(path: Path, ext: str) -> list[Grid]:
+    from PIL import Image, ImageOps, ImageSequence
+
+    from . import layout
+
+    try:
+        with Image.open(path) as im:
+            pages = [
+                layout.picture_page(ImageOps.exif_transpose(f.copy()), i)
+                for i, f in enumerate(ImageSequence.Iterator(im), 1)
+            ]
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        raise Unreadable(f"Picture could not be read: {e}") from e
+    grids = _laid_out(pages, "image", [p.no for p in pages])
+    if not grids:
+        some = any(p.words for p in pages)
+        raise Unreadable(
+            "The picture has text but nothing laid out as a table" if some else "No text found in the picture",
+            "needs_extraction" if some else "needs_ocr",
+        )
     return grids
 
 
@@ -337,6 +427,7 @@ READERS = {
     **dict.fromkeys(["xlsx", "xlsm", "xls", "xlsb"], read_excel),
     **dict.fromkeys(["json", "jsonl", "ndjson"], read_json),
     "pdf": read_pdf,
+    **dict.fromkeys(["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"], read_image),
     "parquet": read_parquet,
 }
 MARKUP = {

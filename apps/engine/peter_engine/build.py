@@ -34,6 +34,7 @@ GATHERED = {  # note kinds that can occur once per name or file -> title when th
     "missing_period": "Missing months in {n} places",
     "invalid": "Values in {n} columns did not convert",
     "pdf_pages": "Pages without tables in {n} PDF files",
+    "ocr_unsure": "Uncertain readings in {n} scanned files",
     "file": "{n} files were not loaded",
     "uneven_rows": "Some lines are too short in {n} files",
     "uncached_formulas": "Formulas without saved results in {n} files",
@@ -274,12 +275,39 @@ class Builder:
                 self.auto_pages[
                     (src["path"].split("/")[1] if "/" in src["path"] else src["path"], meta["auto"]["kind"])
                 ].append(g)
+            if meta.get("unsure"):
+                rows = dict(
+                    self.con.execute(
+                        f"SELECT _row, _page FROM '{readers.sql_str(self.ws.root / 'grids' / (g['id'] + '.parquet'))}'"
+                    ).fetchall()
+                )
+                said = {(r, c): s for r, c, s in meta["unsure"]}
+                texts = self.con.execute(
+                    "SELECT * EXCLUDE (_page, _parent) FROM "
+                    f"'{readers.sql_str(self.ws.root / 'grids' / (g['id'] + '.parquet'))}' "
+                    f"WHERE _row IN ({', '.join(str(r) for r in sorted({r for r, _ in said}))}) ORDER BY _row"
+                ).fetchall()
+                self.review(
+                    "ocr_unsure",
+                    g["id"],
+                    f"{len(said):,} uncertain readings in {where}",
+                    f"This was read from a picture. On average the reader was {meta['ocr_mean']:.0%} sure of a cell; "
+                    "the cells listed are below 85%.",
+                    "Compare them with the page. Open a record to see it.",
+                    len(said),
+                    [
+                        f"page {rows[t[0]]}, line {t[0]}: {t[c + 1]} ({s:.0%})"
+                        for t in texts
+                        for (r, c), s in sorted(said.items())
+                        if r == t[0]
+                    ],
+                )
             if meta.get("pages_without_tables"):
                 self.review(
                     "pdf_pages",
                     g["id"],
                     f"Pages without tables in {where}",
-                    f"Pages {meta['pages_without_tables']} contain text but no ruled table, so nothing was "
+                    f"Pages {meta['pages_without_tables']} contain text but no table, so nothing was "
                     "extracted from them.",
                     "Check whether those pages hold records.",
                     len(meta["pages_without_tables"]),

@@ -12,7 +12,7 @@ from typing import Any
 
 import duckdb
 from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -212,6 +212,14 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
         con = query.connect(ws)
         try:
             return ok(query.trace(ws, con, table, row_id))
+        finally:
+            con.close()
+
+    @app.get("/api/evidence/{table}/{row_id}")
+    def evidence(table: str, row_id: str):
+        con = query.connect(ws)
+        try:
+            return Response(query.evidence(ws, con, table, row_id), media_type="image/png")
         finally:
             con.close()
 

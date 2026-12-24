@@ -40,6 +40,7 @@ h2 small, .muted { color: var(--text2); font-weight: 400; }
 .react-flow__edge-text { font-size: 10px; }
 .detail { width: 380px; flex: none; border-left: 1px solid var(--line); padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 12px; background: var(--bg); } .detail.narrow { width: 280px; }
 .detail h2 { overflow-wrap: anywhere; } .path { overflow-wrap: anywhere; font-weight: 600; }
+.page { padding: 0; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: zoom-in; flex: none; } .page img { display: block; width: 100%; } dialog.wide { width: min(1400px, 94vw); max-width: none; } dialog.wide img { width: 100%; }
 .inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .detail > .inline { flex-wrap: nowrap; }
 .mini { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; } .mini th { text-align: left; color: var(--text2); font-weight: 500; } .mini th, .mini td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; } .mini small { display: block; color: var(--text2); }
 .plain { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: 13px; } .plain li { overflow-wrap: anywhere; } .plain b { display: block; font-weight: 500; } .plain span { color: var(--text2); }

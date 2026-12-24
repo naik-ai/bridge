@@ -158,13 +158,29 @@ function TracePanel({ version, table, id, onClose }: { version: string; table: s
       {t.error && <p>{t.error.message}</p>}
       {t.data && <>
         <p className="path">{t.data.file}</p>
-        <p className="muted">{[t.data.sheet && `Sheet ${t.data.sheet}`, t.data.page && `Page ${t.data.page}`, `Row ${num(t.data.row)}`].filter(Boolean).join(' · ')}</p>
+        <p className="muted">{[t.data.sheet && (t.data.page ? t.data.sheet : `Sheet ${t.data.sheet}`), t.data.page && `Page ${t.data.page}`, `Row ${num(t.data.row)}`].filter(Boolean).join(' · ')}</p>
+        {t.data.picture && <PagePicture src={`/api/evidence/${encodeURIComponent(table)}/${id}`} label={`Page ${t.data.page} of ${t.data.file}, with row ${t.data.row} marked`} />}
         <table className="mini"><thead><tr><th>Column</th><th>In the file</th><th>In the database</th></tr></thead>
           <tbody>{t.data.values.map((v) => (
             <tr key={v.column}><td>{v.column}<small>{v.source_column}{v.cell ? ` (${v.cell})` : ''}</small></td><td>{v.source_value ?? <i>empty</i>}</td>
-              <td>{v.invalid ? <span className="warn">did not convert</span> : v.value == null ? <i>empty</i> : String(v.value)}</td></tr>))}</tbody></table>
+              <td>{v.sure != null && <span className="warn">read with {Math.round(v.sure * 100)}% certainty </span>}{v.invalid ? <span className="warn">did not convert</span> : v.value == null ? <i>empty</i> : String(v.value)}</td></tr>))}</tbody></table>
       </>}
     </aside>
+  );
+}
+
+function PagePicture({ src, label }: { src: string; label: string }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [failed, setFailed] = useState(false);
+  if (failed) return <p className="bad" role="alert">The page picture could not be made.</p>;
+  return (
+    <>
+      <button className="page" aria-label={`Enlarge: ${label}`} onClick={() => ref.current?.showModal()}><img src={src} alt={label} onError={() => setFailed(true)} /></button>
+      <dialog ref={ref} className="wide" aria-label={label}>
+        <div className="inline"><h2>{label}</h2><span className="grow" /><button className="btn icon" aria-label="Close picture" onClick={() => ref.current?.close()}><X size={16} /></button></div>
+        <img src={src} alt="" />
+      </dialog>
+    </>
   );
 }
 
