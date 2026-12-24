@@ -1271,3 +1271,55 @@ def test_a_table_may_have_the_name_of_an_internal_one(tmp_path):
     ws = Workspace(tmp_path / "ws")
     ws.add_path(src)
     assert build.update(ws)["tables"] == {n: 5 + i for i, n in enumerate(names)}
+
+
+def test_columns_may_have_any_name(tmp_path):
+    """Names the engine uses in its own queries, and words that mean something to SQL."""
+    names = (
+        "g part k v h x o n s id path sheet page row col raw select from table order group end name amount date".split()
+    )
+    src = tmp_path / "in"
+    src.mkdir()
+    for f, extra in (("one", ""), ("two", "z")):
+        rows = [",".join(names)] + [
+            ",".join(f"{n}{i}{extra}" for n in names[:-2]) + f",{i}.5,2024-01-{i + 1:02}" for i in range(20)
+        ]
+        (src / f"{f}.csv").write_text("\n".join(rows))
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(src)
+    build.update(ws)
+    summary = build.update(ws)  # and again, so that two builds are compared
+    assert summary["rows"]["loaded"] == 40 and summary["cell_issues"] == 0
+
+
+@pytest.mark.parametrize(
+    ("cells", "kind"),
+    [
+        (["1.07599997520447", "2.5"], "DOUBLE"),
+        (["929548.9400000003", "12.5"], "DECIMAL(24,4)"),
+        (["9.09494701772928E-13", "9.09E-13", "104.25"], "DECIMAL(24,4)"),
+        (["3E-9", "0.05"], "DOUBLE"),
+        (["0.00000012", "0.05"], "DOUBLE"),
+    ],
+)
+def test_small_differences_are_kept(tmp_path, cells, kind):
+    rows = "".join(f"n{i},{v}\n" for i, v in enumerate(cells * 4))
+    (tmp_path / "readings.csv").write_text("name,result\n" + rows)
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "readings.csv")
+    build.update(ws)
+    con = query.connect(ws)
+    assert (
+        next(
+            c["type"]
+            for t in query.tables(con)
+            if t["name"] == "readings"
+            for c in t["columns"]
+            if c["name"] == "result"
+        )
+        == kind
+    )
+    if kind == "DOUBLE":
+        assert [v for (v,) in con.execute("SELECT result FROM readings ORDER BY _row").fetchall()][
+            : len(cells)
+        ] == list(map(float, cells))

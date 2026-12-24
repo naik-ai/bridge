@@ -70,6 +70,11 @@ SETTINGS = {"keep_builds": 10}
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 
 
+def junk(path: PurePosixPath) -> bool:
+    """Bookkeeping left by a computer's own file browser. ._name holds only macOS icons and tags for the file name."""
+    return path.name in SKIP_NAMES or path.name.startswith("._") or "__MACOSX" in path.parts
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -132,7 +137,7 @@ class Workspace:
         counts = {"new": 0, "duplicate": 0, "already_known": 0, "failed": 0, "updated": 0}
         files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
         for f in files:
-            if f.name in SKIP_NAMES or f.is_relative_to(self.root):
+            if junk(PurePosixPath(f.name)) or f.is_relative_to(self.root):
                 continue
             name = f.name if path.is_file() else f"{path.name}/{f.relative_to(path).as_posix()}"
             self.put(f, name, str(f), counts)
@@ -280,8 +285,7 @@ class Workspace:
                 if total > MAX_ARCHIVE_BYTES or total > max(f.stat().st_size, 1) * MAX_ARCHIVE_RATIO + 10**8:
                     return fail("Archive expands to a suspicious size; not extracted")
                 for i in infos:
-                    base = PurePosixPath(i.filename).name
-                    if base in SKIP_NAMES or i.filename.startswith("__MACOSX/"):
+                    if junk(PurePosixPath(i.filename)):
                         continue
                     tmp = self.root / "tmp" / hashlib.sha256(f"{name}!{i.filename}".encode()).hexdigest()
                     try:
@@ -351,7 +355,7 @@ class Workspace:
             if tarfile.is_tarfile(f):
                 with tarfile.open(f) as t:
                     for m in t:
-                        if m.isfile() and PurePosixPath(m.name).name not in SKIP_NAMES:
+                        if m.isfile() and not junk(PurePosixPath(m.name)):
                             if not take(t.extractfile(m), m.name):
                                 return
             else:

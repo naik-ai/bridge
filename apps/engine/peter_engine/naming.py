@@ -69,6 +69,8 @@ def agree(column: str, tag: str, table: str, key: str, key_tag: str) -> int:
     t = [singular(w) for w in words(table)]
     if not f:
         return 0  # a column called only "id" is a table's own
+    if any(re.fullmatch(r"column_\d+|[a-z]{1,2}_?\d+", x) for x in (column, key)):
+        return 0  # no heading, or one like v3: such a name says nothing
     f = [singular(w) for w in f]
     k = [singular(w) for w in k]
     if k and f == k and f_id == k_id:

@@ -324,10 +324,23 @@ def squeeze(s: str) -> str:
     return re.sub(r"[\W_]+", "", s).lower()
 
 
+ANYWHERE = frozenset(
+    "age category class code count date day factor freq frequency gender group id index key label length level mean month "
+    "n name no number numeric obs observation order percent period rate rank row sample sd sex score state status subject "
+    "time total treatment trial type unit value values variable weight width year".split()
+)
+
+
+def telling(key: str) -> bool:
+    """Whether a heading says something about what is recorded. x, v3, year and a missing heading are in any table."""
+    return key not in ANYWHERE and not re.fullmatch(r"column_\d+|[a-z]{1,2}_?\d*|[a-z]+_?\d+", key)
+
+
 def similarity(a: dict[str, str], b: dict[str, str]) -> tuple[float, list[str]]:
-    """Weighted Jaccard over column keys; a shared name holding different types is not a match."""
+    """Weighted Jaccard over column keys; a shared name holding different types is not a match, and one that any
+    table could have counts for little."""
     shared = [k for k in a if k in b and compatible(_family(a[k]), b[k])]
-    w = lambda k: 1.5 if k in CONCEPTS else 1.0
+    w = lambda k: 1.5 if k in CONCEPTS else 1.0 if telling(k) else 0.3
     union = sum(w(k) for k in {*a, *b})
     return (sum(map(w, shared)) / union if union else 0.0), shared
 

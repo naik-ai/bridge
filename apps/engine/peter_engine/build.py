@@ -148,6 +148,12 @@ def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: Non
 LOOKALIKE = "'\u2010\u2011\u2012\u2013\u2014\u2212\u2018\u2019\u201c\u201d\u00a0', '------''''\"\" '"
 
 
+def _called(p: Part) -> str:
+    """The name of a table's sheet or file without its dates and numbers, or nothing if that is all it is."""
+    stem = Path(p.source["path"].split("!")[-1]).stem
+    return semantics.dataset_name([stem], "") or semantics.dataset_name([p.grid["sheet"] or ""], "")
+
+
 def _folder(p: Part) -> str:
     return Path(p.source["path"].split("!")[0]).parent.name
 
@@ -519,6 +525,11 @@ class Builder:
                 *sig,
                 *([k.kind for k in p.kinds] if headerless else []),
                 *([p.id] if headerless and len(sig) < 3 else []),
+                *(
+                    []
+                    if p.grid["kind"] in NESTED or any(semantics.telling(semantics.slug(n)) for n in p.region.names)
+                    else [_called(p)]  # headings such as x and n are in many lists, so what the file is called counts
+                ),
             )
             fams[p.family].append(p)
         order = sorted(fams, key=lambda f: (-len(fams[f]), fams[f][0].grid["where"], f))
@@ -597,14 +608,14 @@ class Builder:
                 forced = self._successor(f, groups, fams, decided)
             if forced:
                 leader[f] = forced
-            elif s >= MERGE_AT and len(shared) >= min(3, len(a.keys)):
+            elif s >= MERGE_AT and len(shared) >= min(3, len(a.keys)) and any(map(semantics.telling, shared)):
                 leader[f] = g
             elif same:
                 leader[f] = same[0]
                 by_kind[same[0]].append((f, same[1]))
             else:
                 leader[f] = f
-                if s >= SUGGEST_AT and len(shared) >= 2:
+                if s >= SUGGEST_AT and sum(map(semantics.telling, shared)) >= 2:
                     pair = "|".join(sorted((f, g)))
                     self.review(
                         "group",
@@ -692,7 +703,7 @@ class Builder:
         for place, names in places.items():
             alone = [n for n, fs in names.items() if n]
             layouts = {f for fs in names.values() for f in fs}
-            if len(alone) >= 4 and not names.get("") and len(layouts) >= 0.6 * len(names):
+            if len(alone) >= 4 and len(names.get("", ())) <= len(alone) and len(layouts) >= 0.6 * len(names):
                 tables.add(place)
         return {
             f: {at[p.id] for p in members} if all(at[p.id][0] in tables for p in members) else set()
@@ -1132,14 +1143,19 @@ class Builder:
         )
 
     def _cell_issues(self, ds: str, p: Part, types: dict[str, str], body: str) -> None:
-        for k, c, kd in zip(p.keys, p.region.cols, p.kinds):
-            if types[k] == "VARCHAR" or (kd.clean and kd.kind != "text"):
-                continue
-            self.con.execute(
-                f"INSERT INTO _meta.cell_issues SELECT '{ds}', md5(_pid || ':' || _row), '{k}', c{c}, '{types[k]}' "
-                f"FROM {body} WHERE _status='record' AND NOT blank_typed(c{c}) "
-                f"AND {cast_sql(f'c{c}', kd, types[k])} IS NULL"
-            )
+        bad = [
+            (k, c, f"(NOT blank_typed(c{c}) AND {cast_sql(f'c{c}', kd, types[k])} IS NULL)")
+            for k, c, kd in zip(p.keys, p.region.cols, p.kinds)
+            if types[k] != "VARCHAR" and (not kd.clean or kd.kind == "text")
+        ]
+        if not bad:
+            return
+        cells = ", ".join(f"{{'col': '{k}', 'raw': c{c}, 'as': '{types[k]}', 'bad': {test}}}" for k, c, test in bad)
+        self.con.execute(
+            f"INSERT INTO _meta.cell_issues SELECT '{ds}', id, x.col, x.raw, x.\"as\" FROM (SELECT md5(_pid || ':' || _row) "
+            f"AS id, unnest([{cells}]) AS x FROM {body} WHERE _status='record' AND ({' OR '.join(t for *_, t in bad)})) "
+            "WHERE x.bad"
+        )
 
     def _outside(self) -> None:
         """Titles, notes and anything else in a grid that belongs to no table."""
@@ -1535,7 +1551,7 @@ class Builder:
         self.insert("_t_grid_of", [(p.id, at[u["grid"]["id"]]) for u in self.unplaced for p in u["parts"]])
         con.execute("CREATE TEMP TABLE _t_grid_at(f VARCHAR, path VARCHAR, sheet VARCHAR, g INT)")
         self.insert("_t_grid_at", [(g["file"], paths[g["sha"]], g["sheet"] or "", i) for i, g in enumerate(grids)])
-        seen = [f"SELECT g, _row FROM {q(t)} JOIN _t_grid_of ON part=_part" for t in self.datasets]
+        seen = [f"SELECT o.g, t._row FROM {q(t)} t JOIN _t_grid_of o ON o.part=t._part" for t in self.datasets]
         seen.append("SELECT g, source_row FROM _meta.held_rows JOIN _t_grid_of USING (part)")
         seen.append(
             "SELECT g, source_row FROM _meta.rejected_rows r JOIN _t_grid_at a ON a.path=r.file AND a.sheet=r.sheet"

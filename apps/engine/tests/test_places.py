@@ -191,8 +191,8 @@ def test_object_storage(tmp_path):
     server = pytest.importorskip("moto.server").ThreadedMotoServer(port=0)
     server.start()
     try:
-        host, port = server.get_host_and_port()
-        end = f"http://{host}:{port}"
+        _, port = server.get_host_and_port()
+        end = f"http://127.0.0.1:{port}"
         s3 = boto3.client(
             "s3", endpoint_url=end, region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s"
         )

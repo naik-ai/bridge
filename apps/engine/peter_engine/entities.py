@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from functools import cache
 from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz, process
@@ -510,6 +511,64 @@ def _registry(b: Builder, reg: str, norm) -> None:
     con.execute("DROP TABLE _t_reg; DROP TABLE _t_hits")
 
 
+def _shared_values(b: Builder, stats: dict, keys: list[tuple[str, str]]) -> dict[tuple, list[tuple]]:
+    """For each column, the keys that hold at least a tenth of a sample of its values. Every link worth having holds
+    far more than that, and with hundreds of tables it saves comparing every column with every key in full."""
+    from .build import q
+
+    con, cols = b.con, [k for k, s in stats.items() if s[2]]
+    at = {k: i for i, k in enumerate(cols)}
+    con.execute("CREATE TEMP TABLE _t_some(k INT, v VARCHAR)")
+    con.execute("CREATE TEMP TABLE _t_keys(k INT, v VARCHAR)")
+    whole = lambda ds, some: (
+        f"SELECT DISTINCT unnest([{', '.join(str(at[ds, c]) for c in some)}]) AS k, "
+        f"unnest([{', '.join(q(c) + '::VARCHAR' for c in some)}]) AS v FROM {q(ds)}"
+    )
+    of: dict[str, list[str]] = {}
+    for ds, c in cols:
+        of.setdefault(ds, []).append(c)
+    for ds, some in of.items():
+        step = stats[ds, some[0]][0] // 20_000 + 1
+        con.execute(
+            f"INSERT INTO _t_some SELECT k, v FROM ({whole(ds, some)} WHERE rowid % {step} = 0) WHERE v IS NOT NULL "
+            "QUALIFY row_number() OVER (PARTITION BY k ORDER BY hash(v), v) <= 200"
+        )
+    big = {k for k in keys if stats[k][0] > 100_000}  # looked up where they are rather than copied
+    small: dict[str, list[str]] = {}
+    for ds, c in keys:
+        if (ds, c) not in big:
+            small.setdefault(ds, []).append(c)
+    for ds, some in small.items():
+        con.execute(f"INSERT INTO _t_keys {whole(ds, some)}")
+    found = con.execute(
+        "WITH n AS (SELECT k, count(*) AS n FROM _t_some GROUP BY 1) SELECT s.k, o.k, count(*) FROM _t_some s "
+        "JOIN _t_keys o USING (v) JOIN n ON n.k=s.k GROUP BY 1, 2, n.n HAVING count(*) >= n.n / 10"
+    ).fetchall()
+    for ds, c in big:
+        found += con.execute(
+            f"SELECT s.k, {at[ds, c]}, count(*) AS hit FROM _t_some s JOIN (SELECT k, count(*) AS n FROM _t_some GROUP BY 1) n "
+            f"USING (k) WHERE v IN (SELECT {q(c)}::VARCHAR FROM {q(ds)}) GROUP BY 1, n.n HAVING hit >= n.n / 10"
+        ).fetchall()
+    con.execute("DROP TABLE _t_some; DROP TABLE _t_keys")
+    out: dict[tuple, list[tuple]] = {}
+    for a, z, _ in sorted(found, key=lambda r: r[1]):
+        out.setdefault(cols[a], []).append(cols[z])
+    return out
+
+
+SHARED = set(
+    "year time date month day week quarter hour period age sex gender amount value total count n x y rate".split()
+)
+
+
+def _points(column: str, tag: str, table: str) -> bool:
+    """A year or an age is a measure, not a pointer, unless the other table is a list of exactly those."""
+    said, is_id = naming.split(column, tag)
+    if is_id or not said or not set(said) <= SHARED:
+        return True
+    return bool(set(said) & {naming.singular(w) for w in naming.words(table)})
+
+
 def relationships(b: Builder) -> None:
     """Foreign keys: explicit from nesting or resolved ids, inferred from value containment."""
     from .build import q
@@ -544,12 +603,20 @@ def relationships(b: Builder) -> None:
     tag = {ds: naming.prefix([*cols]) for ds, cols in b.columns.items()}
     for ds, c in keys:
         b.keys.setdefault(ds, c)
+    near = _shared_values(b, stats, keys)
+
+    @cache
+    def counted(ds: str, c: str) -> bool:
+        """Whether a key only numbers its rows, 1 to n, and so would contain any small numbers."""
+        low, high = con.execute(f"SELECT min({q(c)}), max({q(c)}) FROM {q(ds)}").fetchone()
+        return low in (0, 1) and high - low + 1 == stats[ds, c][0]
+
     for (ds, c), (n, _nn, d, _w) in stats.items():
         if not d:
             continue
         options = []
         own = naming.own(c, tag[ds], ds)
-        for kd, kc in keys:
+        for kd, kc in near.get((ds, c), ()):
             if kd == ds or b.columns[ds][c] != b.columns[kd][kc]:
                 continue
             is_int = b.columns[ds][c] == "BIGINT"
@@ -560,8 +627,19 @@ def relationships(b: Builder) -> None:
                 continue
             if min(d, stats[(kd, kc)][0]) < 3 and (named < 2 or not naming.split(kc, tag[kd])[1]):
                 continue  # in very short lists anything can agree, so both names have to say it is an identifier
+            if named and not _points(c, tag[ds], kd):
+                continue  # rows of the same year are not about the same thing
+            if not named and (stats[(kd, kc)][3] or 0) <= 3 and not naming.split(c, tag[ds])[1]:
+                continue  # A, B and C are used to label everything
             if not named and (stats[(kd, kc)][3] or 0) > 20:
                 continue  # streets and descriptions repeat without pointing at anything
+            if (
+                is_int
+                and not naming.split(kc, tag[kd])[1]
+                and not naming.agree(c, tag[ds], kd, "id", "")
+                and counted(kd, kc)
+            ):
+                continue  # pairs 1 to 20 here and pairs 1 to 30 there are different pairs
             hit = con.execute(
                 f"SELECT count(*) FROM (SELECT DISTINCT {q(c)} AS v FROM {q(ds)} WHERE {q(c)} IS NOT "
                 f"NULL) WHERE v IN (SELECT {q(kc)} FROM {q(kd)})"

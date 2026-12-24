@@ -47,6 +47,7 @@ def _fmts(f: list[str]) -> str:
 
 
 MACROS = [
+    "CREATE OR REPLACE TEMP MACRO off4(x) AS abs(try_cast(x AS DOUBLE) - round(try_cast(x AS DOUBLE), 4))",
     # £1,234.50  (1,234.50)  1234.50-  1.234,50.  Accounting formats print zero as £-
     r"""CREATE OR REPLACE TEMP MACRO num_core(x) AS
         regexp_replace(regexp_replace(trim(x), '(GBP|USD|EUR|[£$€₹¥\s])', '', 'g'), '^\((.*)\)$|^(.*)-$', '-\1\2')""",
@@ -89,12 +90,13 @@ NUMBER_METRICS = {
     "comma": "{k} AND {c} IS NOT NULL",
     "frac": "{k} AND regexp_matches({p}, '[.eE]')",
     "exp": "regexp_matches({p}, '[eE]')",
-    # Written with an exponent and not exact at four decimals. 9.09E-13 is what Excel leaves of a zero.
-    "far": "regexp_matches({p}, '[eE]') AND (abs(try_cast({p} AS DOUBLE)) >= 1e15 "
-    "OR abs(try_cast({p} AS DOUBLE) - round(try_cast({p} AS DOUBLE), 4)) > 1e-7)",
+    # Written with an exponent and not exact at four decimals. Adding up pounds and pence in Excel leaves 9.09E-13 where
+    # zero should be, always a whole number of 2^-44ths, which a real small number such as 3E-9 is not.
+    "far": "regexp_matches({p}, '[eE]') AND (abs(try_cast({p} AS DOUBLE)) >= 1e15 OR off4({p}) > 1e-7 "
+    "OR abs(off4({p}) * pow(2, 44) - round(off4({p}) * pow(2, 44))) > 0.02)",
     "part": "regexp_matches({p}, '[.eE]') AND try_cast({p} AS DOUBLE) % 1 <> 0",
     # More than 4 decimals that mean something. Excel stores 929548.94 as 929548.9400000003, which does not count.
-    "fine": r"regexp_matches({p}, '\.\d{{5,}}') AND abs(try_cast({p} AS DOUBLE) - round(try_cast({p} AS DOUBLE), 4)) > 1e-7",
+    "fine": r"regexp_matches({p}, '\.\d{{5,}}') AND off4({p}) > greatest(1e-9, abs(try_cast({p} AS DOUBLE)) * 1e-14)",
 }
 DATE_METRICS = {
     "dmy": "{k} AND {d} IS NOT NULL",

@@ -1,0 +1,121 @@
+"""Every cell of every CSV in a folder, read by Python's own csv module, against the database the engine built from it.
+
+Usage: python evals/cells.py FOLDER [WORKSPACE]
+A cell is right when the database holds the same text, or the same number or date. An empty cell must be empty. Rows that
+the engine set aside must be listed with a reason."""
+
+from __future__ import annotations
+
+import csv
+import re
+import sys
+import tempfile
+from collections import Counter
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from peter_engine import build, query
+from peter_engine.build import q
+from peter_engine.readers import detect_encoding
+from peter_engine.store import Workspace
+
+EMPTY = {"", "na", "n/a", "null", "none", "nan", "-", "#n/a"}
+
+
+def number(s: str) -> Decimal | None:
+    t = re.sub(r"[£$€,\s%]", "", s)
+    t = f"-{t[1:-1]}" if re.fullmatch(r"\(.*\)", t) else t
+    try:
+        v = Decimal(t)
+        return v if v.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def same(raw: str, got: object) -> bool:
+    raw = raw.strip()
+    if got is None:
+        return raw.lower() in EMPTY
+    if isinstance(got, bool):
+        return raw.lower() in (("true", "t", "yes", "y", "1") if got else ("false", "f", "no", "n", "0"))
+    if isinstance(got, (date, datetime)):
+        parts = [int(x) for x in re.findall(r"\d+", raw)]
+        return got.day in parts and (got.year in parts or got.year % 100 in parts)
+    if isinstance(got, str):
+        squash = lambda s: re.sub(r"\s+", " ", s).strip()
+        return squash(raw) == squash(got)
+    n = number(raw)
+    return n is not None and (n == Decimal(str(got)) or abs(float(n) - float(got)) <= 1e-9 * max(1.0, abs(float(n))))
+
+
+def main() -> None:
+    csv.field_size_limit(10**9)
+    folder = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as d:
+        ws = Workspace(sys.argv[2] if len(sys.argv) > 2 else d)
+        if not ws.latest_build():
+            ws.add_path(folder)
+            build.update(ws)
+        con = query.connect(ws)
+        tally, wrong = Counter(), []
+        kept = Counter()
+        invalid = set(con.execute("SELECT row_id, col FROM _meta.cell_issues").fetchall())
+        for r in ws.rows("SELECT path, status FROM sources WHERE ext='csv'"):
+            kept[r["status"]] += 1
+            if r["status"] != "parsed":
+                continue
+            f = folder.parent / r["path"]
+            with f.open(encoding=detect_encoding(f), newline="") as fh:
+                rows = list(csv.reader(fh))
+            tally["files"] += 1
+            aside = dict(
+                con.execute("SELECT source_row, reason FROM _meta.rejected_rows WHERE file=?", [r["path"]]).fetchall()
+            )
+            held = {
+                x
+                for (x,) in con.execute(
+                    "SELECT source_row FROM _meta.held_rows h JOIN _meta.parts p ON p.part=h.part WHERE p.file=?",
+                    [r["path"]],
+                ).fetchall()
+            }
+            found: dict[int, dict[int, object]] = {}
+            for part, ds, layout in con.execute(
+                "SELECT part, dataset, layout FROM _meta.parts WHERE file=?", [r["path"]]
+            ).fetchall():
+                cols = con.execute(
+                    "SELECT grid_column, target_column FROM _meta.mappings WHERE layout=? AND dataset=?", [layout, ds]
+                ).fetchall()
+                sel = ", ".join(q(c) for _, c in cols)
+                for row in con.execute(f"SELECT _row, _id, {sel} FROM {q(ds)} WHERE _part=?", [part]).fetchall():
+                    found[row[0]] = {i: (v, (row[1], c)) for (i, c), v in zip(cols, row[2:])}
+            for n, row in enumerate(rows, 1):
+                if not any(c.strip() for c in row):
+                    continue
+                tally["rows"] += 1
+                if n in found:
+                    tally["records"] += 1
+                    for i, raw in enumerate(row):
+                        got, at = found[n].get(i, (None, None))
+                        tally["cells"] += 1
+                        if same(raw, got):
+                            tally["right"] += 1
+                        elif at in invalid:
+                            tally["listed as unreadable"] += 1
+                        else:
+                            tally["wrong"] += 1
+                            wrong.append((r["path"], n, i, raw[:60], str(got)[:60]))
+                elif n in held:
+                    tally["held back with a reason"] += 1
+                elif n in aside:
+                    tally[f"set aside: {aside[n]}"] += 1
+                else:
+                    tally["LOST"] += 1
+                    wrong.append((r["path"], n, "row", str(row)[:80], "nowhere"))
+        print(dict(kept), dict(tally))
+        for (p, i), n in Counter((w[0], w[2]) for w in wrong).most_common(25):
+            print(f"{n:7} {p} column {i}", next(w[1:] for w in wrong if (w[0], w[2]) == (p, i)))
+
+
+if __name__ == "__main__":
+    main()
