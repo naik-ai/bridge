@@ -1,72 +1,116 @@
-# Local data engine: status
+# Bridge data engine: project record
 
-Turns a folder of messy files into a linked database you can trace back to source cells. Engine: `apps/engine`.
-App: `apps/studio`. It runs on one machine and is separate from the cloud dashboard code in `apps/api` and `apps/web`.
+Turns a folder of messy files into a linked database that can be traced back to source cells. The engine is in
+`apps/engine`, the app in `apps/studio` and the installers in `apps/desktop`. It is separate from the cloud dashboard code in
+`apps/api` and `apps/web`. What was asked for and what proves it: [REQUIREMENTS.md](REQUIREMENTS.md).
 
 ## Run it
 
 ```bash
 cd apps/studio && pnpm install --ignore-workspace && pnpm build
 cd ../engine && uv venv && uv pip install -e ".[dev]"
-uv run peter serve            # http://localhost:8765
-uv run pytest                 # set PETER_TEST_PG to a PostgreSQL DSN to include the load test
-uv run python evals/score.py  # accuracy
+uv run peter serve                         # one person: http://localhost:8765
+uv run peter organisation HOME NAME EMAIL  # several people: prints a link for the owner
+uv run peter share HOME
+uv run pytest                              # set PETER_TEST_PG and PETER_TEST_MYSQL to include real servers
 ```
 
 The assistant is optional: `ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart`.
-Column names, samples and query results it reads are sent to the Claude API.
+Another provider or a local model: set `PETER_AI_URL`, `PETER_AI_MODEL` and `PETER_AI_KEY`. Column names, samples and query
+results that the assistant reads are sent to whichever is used.
 
 ## Design rules
 
-- Originals are stored unchanged by content hash. A build is a pure function of originals plus active decisions, written to
-  a new file and swapped in. Undoing a decision and rebuilding restores the earlier result exactly.
+- Originals are stored unchanged by content hash. A build is a pure function of originals and active decisions, written to a
+  new file and swapped in. Undoing a decision and rebuilding restores the earlier result.
 - Every non-empty source row ends as a record, held back, or set aside with a reason. Otherwise the build fails.
-- Weak evidence produces a question, not a change. Company names merge automatically only on a shared registration number or
-  an identical name after normalising case, punctuation and Ltd/Limited.
+- Weak evidence produces a question, not a change.
 - The assistant can propose decisions. Only a person can approve them.
 
-## Measured
+## Reading: every cell against another reader
 
-| Check | Data | Result |
-|---|---|---|
-| Records fully correct, no help | Synthetic, seeds 7, 8, 9 | 1002 of 1242 each. All 240 misses are one column headed only "Reference", kept under its own name |
-| Records fully correct after one answer | Same | 1242 of 1242 each |
-| Company links | Same | 28 of 28, 0 false merges |
-| Table links found | nycflights13, real | 5 of 5, 0 extra |
-| Records loaded | nycflights13, real | 367,687 of 367,687 |
-| Build speed | 5,000,000 generated rows, 295 MB CSV, 4 CPUs | 19.7 s, 1.9 GB peak memory |
-| Many small files, first build | 1,000 generated CSVs, 200,000 rows | about 40 s, 0.3 GB |
-| Same workspace, rebuild | Same | about 20 s |
-| Page of rows | Same | about 30 ms; first page of a sort 0.2 s; middle of a sort 1.8 s |
+`python evals/cells.py FOLDER` reads each CSV with Python's own csv module and compares every cell with the database.
 
-The synthetic files and the engine have the same author, so those scores show the engine does what was intended, not how it
-copes with files nobody designed. That needs the public-data evaluation below, which has not been run.
+| Data | Files | Cells compared | Different |
+|---|---|---|---|
+| pydataset: 758 datasets from many fields | 724 CSV | 12,293,132 | 0 |
+| 9 packages (statsmodels, libpysal, bokeh, vega and others) | 362 CSV | 11,248,484 | 0 |
+| 14 packages (wooldridge, ISLP, faraway, linearmodels and others) | 297 CSV | 10,884,905 | 0 |
 
-## Coverage of the build mandate
+Cells that hold text in a column of numbers are listed as unreadable and count as neither: 90, 19 and 0.
+"Different" is after fixing what the first runs showed, so these files no longer count as unseen. The first runs found:
 
-| Area | State |
+| Data, first run | Found |
 |---|---|
-| CSV, TSV, Excel, JSON, JSONL, Parquet, zip, tar, gzip | Working, tested |
-| HTML, Markdown and Word tables, XML, Avro, SQL dumps | Working. Tested on small written examples only |
-| Web pages by address | Working, tested, tried on 5 live sites. Finds tables, repeated items, published schema.org data and articles (webxtract, MIT). Follows next-page links, obeys robots.txt, opens public addresses only. Pages built by scripts in the browser are reported, not read |
-| Claude writing web extraction recipes | Tools and approval flow tested without Claude. Recipe quality not measured |
-| PDF tables | Ruled tables with real text only. Scans and unruled layouts are reported, not read |
-| Table finding, layout grouping, column naming, types | Working, tested |
-| Payment lists from different publishers | Combined into `supplier_payments` when a layout has a supplier, an amount, a date or period and a spending category. Undo per layout in Review. Net, gross and plain amounts stay in separate columns |
-| Review questions, decisions, undo | Working, tested in a browser |
-| Company matching, table links | Working, tested. People and other entity types not built |
-| Source tracing | Working, tested |
-| Unusual amounts, possible duplicates, missing months | Working. No accuracy measured |
-| PostgreSQL, CSV, Excel, Parquet, DuckDB export | PostgreSQL, CSV and Excel tested. Parquet and DuckDB not tested. PostgreSQL also works from the app |
-| Data dictionary | Included with CSV and Parquet exports |
-| Pipeline view, data grid, review, SQL | Working, checked in a browser in light, dark and phone width |
-| Assistant | Loop tested against a local stand-in. Never run against Claude |
-| UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Started. 96 files from 8 councils for development, 42 from 4 other councils held out, first opened on 24 December 2026 with the engine at commit 8400e05: payment lists of 3 of 4 councils were combined unaided and the fourth after one answer. Totals matched an independent reading in all 36 CSV and Excel files; the 6 PDFs summed to the same total as the CSVs of the same months. That run counted those 6 months twice, which was fixed afterwards, so this set no longer counts as unseen. Several councils refuse automated downloads or disallow them in robots.txt, so they are left out. Companies House snapshot downloaded. On the development files, row counts and amount totals match an independent reading in 95 of 96 files; the other is a PDF with unruled pages, reported as unread |
-| Final format described by the user | Working, tested. Name the columns wanted; the app finds sources, stacks tables and traces back to cells |
-| Charts from query results, saved queries, command palette | Working, checked in a browser |
-| Resizable panels, inline cell editing | Not built |
-| Prose documents, images, OCR, cloud and database sources | Not built. Files are reported as unsupported |
-| Incremental rebuild | Unchanged files are not read or typed again, but tables are rebuilt in full |
-| More than 1,000 files in one workspace | Not measured |
-| Accounts, organisations, encryption at rest | Not built. Single user on one machine |
-| Desktop installer | Not built. Opens in a browser |
+| pydataset | 579 values rounded to four decimals. 162 useless questions. Unrelated lists put in one table because both had x and y |
+| 9 packages | The build stopped on a table of 20,190 columns, and 400 columns took 29 s. 21,570 rows left out: single columns and columns lined up with spaces. One file with its headings one column off |
+| 14 packages | 3 values wrong (the calling codes "76,77" read as 76.77). Dots that mean "missing" listed as unreadable (1,355). 65 rows of a one-column list left out. Prices of two indexes in one table with nothing to say which is which |
+
+Workbooks: 1,203,565 of 1,203,569 cells in 784 files (`evals/workbooks.py`). dBase: 24,761 of 24,761 cells in 33 files.
+Documents (`evals/documents.py`): all ruled, borderless and photographed tables, 22 of 23 scans.
+
+## Understanding
+
+| Check | Data | First unaided run | Now |
+|---|---|---|---|
+| Links between tables | TPC-H, TPC-DS, Lahman, Northwind | 0/9, 0/104, 22/22, 3/6 | 9/9, 102/104, 22/22, 6/6 and 1 extra |
+| Column meaning | 6 councils kept back | 45/58 | 56/58 |
+| Merged organisation names that are right | Councils against Companies House | not kept | 99.05% (target 99.5%) |
+| Same, names that should be merged and are | Same | not kept | 41.5 to 44.7% |
+| Questions | First council set, 138 files | 985 | 9 |
+| Questions | 309 files, 14 packages | 5 | |
+| Synthetic answer key (`evals/score.py`) | 1,242 records | 1,002 | 1,242 after one answer |
+
+The low share of names merged is deliberate: the rest are shown as possible matches, not joined.
+
+## Speed
+
+4 CPUs, 16 GB, first build including reading.
+
+| Data | Time | Peak memory |
+|---|---|---|
+| 758 unrelated real datasets, 1,155,162 records | 82.6 s | 1.1 GB |
+| 9 packages, 4,273,404 records | 68.7 s | 1.5 GB |
+| 14 packages, 1,171,891 records | 49.8 s | 0.9 GB |
+| 10,000 files, 594,676 real records | 92.1 s | 1.0 GB |
+| Generated TPC-H, 34,636,634 records, 4.3 GB | 160.9 s | 8.0 GB |
+| Companies House, 5,691,195 companies | 40.1 s | not kept |
+| Contracts Finder, 998,081 rows | 32.8 s | not kept |
+| Councils, contracts and register together, 1,239,687 records | 92.8 s | not kept |
+
+100 million records has not been tried.
+
+## Data used
+
+None of it is in this repository.
+
+| Data | Source | Licence |
+|---|---|---|
+| 244 files of 24 councils | [council-files.csv](council-files.csv) | Open Government Licence where recorded; the first 138 files carry no recorded licence |
+| Companies House company snapshot | download.companieshouse.gov.uk | Free public data |
+| Contracts Finder, one month | data.open-contracting.org | Open Government Licence |
+| Test workbooks | Public test sets of Apache POI and others | Apache 2.0 and as published |
+| Datasets inside Python and npm packages, fetched 24 December 2026 | PyPI, npm | That of each package |
+| TPC-H, TPC-DS | Generated by DuckDB | Generated |
+
+Councils that refuse automated downloads, or disallow them in robots.txt, were left out.
+
+Fields covered: public spending, procurement, company registers, retail sales, wages and employment, housing, banking and
+stock prices, air travel, health and survival studies, education, crime, sport, energy and weather, maps.
+No real accounting ledgers, invoices, manufacturing or human resources files were found under an open licence.
+
+## Needs the owner
+
+| What | For |
+|---|---|
+| An AI key in the environment's settings, and a budget | Trying the assistant for real and measuring what it adds |
+| An Apple Developer ID and a Windows signing certificate | Installers that open without a warning |
+| Test accounts for Google Drive and Microsoft 365 | Trying those two connections |
+| A yes to the terms of Microsoft's SQL Server image | Trying SQL Server |
+
+## Next
+
+1. Entity precision to 99.5%.
+2. Sensitive information, cell comments, crossed and transposed tables, backup and restore.
+3. The final folder challenge on data nobody here has looked at.
+4. User guide, then the final report.
