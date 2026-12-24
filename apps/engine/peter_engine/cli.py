@@ -1,4 +1,4 @@
-"""peter add|place|sync|build|serve|share|organisation|export|postgres"""
+"""peter add|place|sync|build|serve|share|organisation|export|postgres|backup|restore"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import build, export, places
+from . import backup, build, export, places
 from .store import Workspace
 
 UI = Path(__file__).resolve().parents[2] / "studio" / "dist"
@@ -37,7 +37,19 @@ def main() -> None:
     pg = sub.add_parser("postgres", help="load into a new PostgreSQL schema")
     pg.add_argument("dsn")
     pg.add_argument("--schema", default="peter")
+    bk = sub.add_parser("backup", help="copy a workspace or a shared engine's folder into one zip file")
+    bk.add_argument("home")
+    bk.add_argument("to")
+    rs = sub.add_parser("restore", help="unpack such a copy into a new folder")
+    rs.add_argument("copy")
+    rs.add_argument("home")
     a = ap.parse_args()
+    if a.cmd == "backup":
+        print(f"{backup.save(a.home, a.to)} files copied to {a.to}")
+        return
+    if a.cmd == "restore":
+        print(f"{backup.restore(a.copy, a.home)} files restored to {a.home}")
+        return
     if a.cmd == "serve":
         import uvicorn
 

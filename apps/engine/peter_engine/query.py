@@ -116,6 +116,7 @@ def trace(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: str
         raise KeyError(table)
     made = con.execute("SELECT col, source_table, source_column FROM _meta.outputs WHERE name=?", [table]).fetchall()
     if made:  # the user's own output: find the discovered table this row came from
+        row_id = row_id.split("~")[0]  # one of several rows made from it
         for origin in dict.fromkeys(t for _, t, _ in made):
             if con.execute(f"SELECT 1 FROM {q(origin)} WHERE _id=?", [row_id]).fetchone():
                 got = trace(ws, con, origin, row_id)
@@ -194,7 +195,7 @@ def evidence(ws: Workspace, con: duckdb.DuckDBPyConnection, table: str, row_id: 
         t for (t,) in con.execute("SELECT DISTINCT source_table FROM _meta.outputs WHERE name=?", [table]).fetchall()
     ]
     for name in made or [table]:
-        got = con.execute(f"SELECT _part, _row, _page FROM {q(name)} WHERE _id=?", [row_id]).fetchone()
+        got = con.execute(f"SELECT _part, _row, _page FROM {q(name)} WHERE _id=?", [row_id.split("~")[0]]).fetchone()
         if got:
             break
     else:

@@ -59,6 +59,7 @@ DECISION_KINDS = {
     "same_role",
     "overlap",
     "output",
+    "by_period",
     "extract",
 }
 MAX_ARCHIVE_DEPTH = 4

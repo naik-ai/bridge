@@ -1464,3 +1464,57 @@ def test_comments_on_cells_are_kept(tmp_path):
     assert con.execute("SELECT cell, comment FROM _meta.comments").fetchall() == [("B4", "Price agreed by phone")]
     row = con.execute("SELECT _id FROM prices WHERE _row=4").fetchone()[0]
     assert query.trace(ws, con, "prices", row)["comments"] == [{"cell": "B4", "text": "Price agreed by phone"}]
+
+
+def test_a_column_for_every_month_can_be_stood_up(tmp_path):
+    from peter_engine import export
+
+    months = "Jan 2024,Feb 2024,Mar 2024,Apr 2024".split(",")
+    rows = [[f"Shop {i}", *(str(i * 10 + m) for m in range(4))] for i in range(1, 9)]
+    rows[2][2] = ""
+    (tmp_path / "sales.csv").write_text("\n".join(",".join(r) for r in [["Shop", *months], *rows]))
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "sales.csv")
+    build.update(ws)
+    ask = next(r for r in query.reviews(ws) if r["kind"] == "by_period")
+    assert ask["need"] == "later"
+    o = ask["options"][0]
+    decision = ws.decide(o["kind"], o["key"], o["value"])
+    build.update(ws)
+    con = query.connect(ws)
+    got = con.execute("SELECT shop, period, value FROM sales_by_period ORDER BY _row, period").fetchall()
+    want = {
+        (r[0], m.lower().replace(" ", "_"), float(v)) for r in rows for m, v in zip(months, r[1:], strict=True) if v
+    }
+    assert {(a, b, float(c)) for a, b, c in got} == want and len(got) == 31
+    row = con.execute("SELECT _id FROM sales_by_period LIMIT 1").fetchone()[0]
+    assert query.trace(ws, con, "sales_by_period", row)["file"] == "sales.csv"
+    con.close()
+    for fmt in ("xlsx", "sql"):
+        export.export(ws, fmt)
+    ws.resolve(decision, "revoke")
+    build.update(ws)
+    assert "sales_by_period" not in {t["name"] for t in query.tables(query.connect(ws))}
+
+
+def test_backup_and_restore(tmp_path):
+    from peter_engine import backup
+
+    (tmp_path / "prices.csv").write_text("item,price\n" + "".join(f"Item {i},{i * 2}\n" for i in range(9)))
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "prices.csv")
+    build.update(ws)
+    n = backup.save(tmp_path / "ws", tmp_path / "copy.zip")
+    assert backup.restore(tmp_path / "copy.zip", tmp_path / "back") == n
+    back = Workspace(tmp_path / "back")
+    rows = "SELECT * FROM prices ORDER BY _row"
+    want = query.connect(ws).execute(rows).fetchall()
+    assert query.connect(back).execute(rows).fetchall() == want and len(want) == 9
+    build.update(back)
+    assert query.connect(back).execute(rows).fetchall() == want
+    for work in (
+        lambda: backup.save(tmp_path / "ws", tmp_path / "copy.zip"),
+        lambda: backup.restore(tmp_path / "copy.zip", tmp_path / "back"),
+    ):
+        with pytest.raises(FileExistsError):
+            work()

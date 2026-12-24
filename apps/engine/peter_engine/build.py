@@ -37,6 +37,14 @@ NAMED_MONTH = re.compile(
 # settled on evidence, and can be undone. Anything else can wait: the data is complete and correct either way.
 URGENT = {"overlap", "date_order", "output"}
 DONE = {"same_kind", "same_layout", "one_date"}
+_MONTH = (
+    "jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec|january|february|march|april|june|july|august|september|october"
+    "|november|december"
+)
+PERIOD = re.compile(
+    rf"_?(?:({_MONTH})(_?\d{{2}}|_?\d{{4}})?|\d{{4}}_({_MONTH})|[a-z]{{0,2}}_?(1[89]|20)\d\d(_\d\d?){{0,2}}"
+    r"|q[1-4](_?\d{2,4})?|\d{4}_q[1-4])"
+)
 DATE_FIRST = ("payment_date", "date", "posting_date", "transaction_date")
 GATHERED = {  # note kinds that can occur once per name or file -> title when there are many
     "org_ambiguous": "{n} names are used with several company numbers",
@@ -1600,6 +1608,51 @@ class Builder:
                     " ".join(problems),
                     "Edit the output.",
                 )
+
+        self._by_period()
+
+    def _by_period(self) -> None:
+        """A column for every month or year is one column of periods and one of values. The rows are laid out that way in
+        a table of their own when a person asks for it; the table as it was published stays."""
+        for ds in self.datasets:
+            cols = self.columns[ds]
+            at = [c for c, t in cols.items() if PERIOD.fullmatch(c) and t in quality.NUMERIC]
+            if len(at) < 3:
+                continue
+            biggest = ", ".join(f"max({q(c)})" for c in at)
+            if self.con.execute(f"SELECT greatest({biggest}) <= 1 FROM {q(ds)}").fetchone()[0] is not False:
+                continue  # yes or no for each month, which describes the row
+            name = f"{ds}_by_period"
+            asked = self.dec["by_period"].get(ds)
+            self.review(
+                "by_period",
+                ds,
+                f"{ds} has a column for each of {len(at)} periods",
+                f"{', '.join(at[:6])}{' and others' if len(at) > 6 else ''}. One row for each period is easier to "
+                "add up and chart.",
+                "The table stays as it is either way.",
+                len(at),
+                None,
+                [{"label": f"Also make {name}", "kind": "by_period", "key": ds, "value": True}],
+            )
+            if not asked or name in self.datasets or name in RESERVED or name in self.dec["output"]:
+                continue
+            rest = [c for c in cols if c not in at]
+            taken = {c.lower() for c in rest}
+            period, value = (n if n not in taken else f"{n}_2" for n in ("period", "value"))
+            one = ", ".join(f"{{'p': '{c.lstrip('_')}', 'v': {q(c)}::DOUBLE}}" for c in at)
+            kinds = {cols[c] for c in at}
+            to = kinds.pop() if len(kinds) == 1 else "DOUBLE"
+            if to != "DOUBLE":
+                one = one.replace("::DOUBLE", "")
+            keep = "".join(f", {q(c)}" for c in rest)
+            self.con.execute(
+                f"CREATE TABLE {q(name)} AS SELECT _id || '~' || u.p AS _id, _file, _sheet, _row, _page{keep}, u.p AS {q(period)}, "
+                f"u.v AS {q(value)} FROM (SELECT *, unnest([{one}]) AS u FROM {q(ds)}) WHERE u.v IS NOT NULL"
+            )
+            told = [(name, i, c, ds, c) for i, c in enumerate(rest)]
+            told += [(name, len(rest), period, ds, None), (name, len(rest) + 1, value, ds, None)]
+            self.insert("_meta.outputs", told)
 
     # ---- 10. accounting -----------------------------------------------------
     def finish(self) -> None:

@@ -203,7 +203,7 @@ def tools(ws: Workspace, said: str = "") -> list:
         value; key can be the page address.
 
         Args:
-            kind: One of map_column, merge_families, date_order, org_match, org_split, org_policy, same_role, overlap, output, extract.
+            kind: One of map_column, merge_families, date_order, org_match, org_split, org_policy, same_role, overlap, by_period, output, extract.
             key: The decision key.
             value_json: The value as JSON, for example "\\"dmy\\"" or "true".
             reason: One or two sentences of evidence, shown to the person.
