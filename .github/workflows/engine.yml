@@ -27,7 +27,7 @@ jobs:
         working-directory: apps/engine
 
   databases:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # its Dovecot is 2.3; tests/mail/start.sh writes settings for that version
     timeout-minutes: 20
     services:
       postgres:

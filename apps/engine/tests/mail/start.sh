@@ -1,5 +1,5 @@
 #!/bin/sh
-# Starts a real mail server for test_mailbox: IMAP over TLS on port 10993 with a certificate of its own. Needs root and dovecot.
+# Starts a real mail server for test_mailbox: IMAP over TLS on port 10993 with a certificate of its own. Needs root and Dovecot 2.3.
 set -e
 umask 022
 D=${1:-/tmp/peter-mail}
