@@ -71,7 +71,7 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
     n.position = { x: column * (W + 90), y: n.data.kind === 'table' ? order.indexOf(n) * step : g.node(n.id).y - H / 2 };
   }
   for (const r of graph.relationships) {
-    link(`t:${r.from_table}`, `t:${r.to_table}`, { label: r.from_column.replace(/^_/, ''), style: { strokeDasharray: r.kind === 'inferred' ? '5 4' : undefined } });
+    link(`t:${r.from_table}`, `t:${r.to_table}`, { label: r.from_column.replace(/^_/, ''), style: { strokeDasharray: r.kind === 'inferred' ? '5 4' : r.kind === 'shared' ? '2 4' : undefined } });
   }
   const made = [...new Set(graph.outputs.map((o) => o.name))];
   const right = Math.max(1, ...graph.tables.filter((t) => !t.output).map((t) => 2 + depth.get(t.name)!)) + 1;
@@ -188,8 +188,8 @@ function TableDetail({ t, graph, onOpen }: { t: Table; graph: Graph; onOpen: (t:
     <table className="mini"><thead><tr><th>Column</th><th>Type</th></tr></thead>
       <tbody>{t.columns.map((c) => <tr key={c.name}><td>{c.name}</td><td>{c.type.toLowerCase()}</td></tr>)}</tbody></table>
     {rel.length > 0 && <><h3>Links</h3><ul className="plain">{rel.map((r) => (
-      <li key={r.from_table + r.from_column + r.to_table}><b>{r.from_table}.{r.from_column} → {r.to_table}</b>
-        <span>{r.kind === 'inferred' ? 'Inferred: ' : ''}{r.evidence}{r.orphans ? `. ${plural(r.orphans, 'row')} without a match` : ''}</span></li>))}</ul></>}
+      <li key={r.from_table + r.from_column + r.to_table}><b>{r.from_table}.{r.from_column} {r.kind === 'shared' ? '↔' : '→'} {r.to_table}</b>
+        <span>{r.kind === 'inferred' ? 'Inferred: ' : r.kind === 'shared' ? 'Shared codes: ' : ''}{r.evidence}{r.orphans ? `. ${plural(r.orphans, 'row')} without a match` : ''}</span></li>))}</ul></>}
   </>;
 }
 function SourceDetail({ folder, graph }: { folder: string; graph: Graph }) {

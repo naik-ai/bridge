@@ -32,7 +32,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 2 | Nothing silently discarded | Verified | A build fails unless every non-empty row is a record, held back or set aside with a reason |
 | 3 | File kinds, periods, identifiers, repeated structure, duplicates, outliers, unsupported content | Tested | Shown in Sources, Review and the pipeline |
 | 3 | Potentially sensitive information | Tested | Pointed out by table and column. Card and identity numbers are hidden from the assistant. `test_personal_information_is_pointed_out_and_kept_from_the_assistant` |
-| 4 | Group files that hold the same thing; keep unrelated ones apart | Tested | On 400 files from 105 unseen datasets one table held files of two datasets (primary and secondary school preferences). Files wrongly kept apart are not counted |
+| 4 | Group files that hold the same thing; keep unrelated ones apart | Partial | Blind key on 400 unseen files: 1,011 of 1,011 joined pairs right, 70.2% of the pairs that belong together joined. The target is 98% |
 | 4 | Headings in other languages | Missing | Kept under their own names, never matched to each other |
 | 5 | Several tables to a sheet, tables anywhere, header rows, merged cells, repeated headers, hidden parts, totals, notes, damaged files | Verified | 784 workbooks from the Apache POI and other test sets, 1,203,565 of 1,203,569 cells |
 | 5 | Formula results, errors, unsaved formulas | Tested | Values kept, formulas reported. The formula's text is not kept |
@@ -51,7 +51,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 9 | Original kept beside the result; nothing invented | Tested | `test_unconvertible_value_is_reported_not_lost`; every value opens its source cell |
 | 10 | Companies: exact, previous names, numbers, similar names, split, undo | Verified | 99.53% and 99.71% of merged pairs right on two halves of 27,822 suppliers, target 99.5%. 42 to 45% of the pairs that could be merged are |
 | 10 | People, products, places, addresses | Missing | Linked by key where files share one, never matched by likeness |
-| 11 | Links between tables, stated and inferred, explained | Verified | TPC-DS 102 of 104, TPC-H 9 of 9, Lahman 22 of 22, Northwind 6 of 6 with 1 extra. Tuned on these; first runs in STATUS |
+| 11 | Links between tables, stated and inferred, explained | Verified | TPC-DS 102 of 104, TPC-H 9 of 9, Lahman 22 of 22, Northwind 6 of 6 with 1 extra. Tuned on these; first runs in STATUS. On open data about half are found |
 | 12 | Trace a value to file, sheet, row, cell, page and picture | Tested | `/api/trace`, `/api/evidence` |
 | 13 | Missing months, duplicates, orphans, outliers, type conflicts, changed layouts | Tested | No accuracy measured for outliers |
 | 13 | Quality measures for table, column and file | Partial | Counts and findings. No score |
@@ -80,7 +80,7 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 29 | Backup and restore | Tested | `test_backup_and_restore` |
 | 29 | Encryption at rest | Missing | Relies on the disk's own encryption |
 | 30 | Whole lifecycle works for each feature | Partial | Follows from the lines above |
-| 31, 32 | Records and reports | Partial | This file, STATUS with its readiness table, and the user guide |
+| 31, 32 | Records and reports | Partial | This file, STATUS with its readiness table, the architecture, the backlog and the user guide |
 
 ## Phase 2
 
@@ -110,6 +110,6 @@ Test names are in `apps/engine/tests`. Measurements and how to repeat them are i
 | 19 | Accounts, organisations, roles, invitations, assignments, retention | Tested | Also driven in a browser |
 | 20 | Installers | Tested | Mac (Apple, Intel) and Windows built, installed and run in CI. On Windows for ARM the x64 one runs. Blocked: signing certificates |
 | 21 | 10,000 files, 25 million records | Tested | 103.9 million records in 462 s on 4 CPUs and 16 GB |
-| 22 | The final folder challenge | Partial | Two draws of unseen files, 909 in all, no row lost, loaded into PostgreSQL. Second draw, first run: 4 urgent questions for 484 files. Against a blind key: all joins right, 70% of the pairs that belong together joined, 2 of 20 links. The assistant's part needs a key |
+| 22 | The final folder challenge | Partial | Two draws of unseen files, 909 in all, no row lost, loaded into PostgreSQL. Second draw, first run: 4 urgent questions for 484 files. Against a blind key: all joins right, 70% of the pairs that belong together joined. Links: 2 of 20 blind, 11 of 20 after looking. The assistant's part needs a key |
 | 23 | Reviewable work, one record | Done | Pull request 2 |
 | 24 | Final report | Partial | Readiness table in STATUS. The product is not finished, so neither is the report |

@@ -36,6 +36,7 @@ Ctrl or ⌘ + K opens a list of every command and table.
 | Possibly the same kind of data | The tables stay apart |
 | Same meaning? | The columns stay apart |
 | Treat near-identical spellings as one organisation? | The names stay apart |
+| … was joined to an earlier layout of its list | Nothing to answer. It was joined although its headings changed, and you can undo it |
 | A column for each period or organisation | The table stays as it is. Say yes to also get one row for each month, year or supplier |
 
 ## Good to know

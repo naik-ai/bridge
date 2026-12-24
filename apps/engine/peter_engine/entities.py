@@ -518,6 +518,91 @@ def _registry(b: Builder, reg: str, norm) -> None:
     con.execute("DROP TABLE _t_reg; DROP TABLE _t_hits")
 
 
+CODE = r"[A-Z0-9][A-Z0-9/._-]{1,19}|https?://\S+[0-9]"  # what an identifier looks like: one word, capitals and digits
+NOT_CODE = r"[0-9.,]+%?|[0-9]{1,2}[:.][0-9]{2}.*|[0-9]{1,4}[/.-][0-9]{1,2}[/.-][0-9]{1,4}"  # sums, times and dates
+
+
+def _shared_codes(b: Builder, stats: dict, tag: dict, rel: list[tuple]) -> list[tuple]:
+    """Lists that use the same codes, such as fleet numbers, where the code repeats in each so neither is the key of the
+    other. Rows can be matched on it, but it is no foreign key and is never exported as one."""
+    from .build import q
+
+    con = b.con
+    codes: dict[tuple[str, str], bool] = {}  # whether the values look like codes whatever the column is called
+    for (ds, c), (_n, _nn, d, w) in stats.items():
+        if not 10 <= d <= 200_000 or (w or 0) > 120 or NAMELESS.fullmatch(c) or c in PERIODS:
+            continue
+        said, is_id = naming.split(c, tag[ds])
+        if {"postcode", "zip", "of", "total"} & set(said) or set(said) <= {"object", "row", "record", "fid", "gid", "x", "y"}:
+            continue  # where something is, or how many there are, not which one it is
+        if b.columns[ds][c] == "BIGINT":
+            if is_id and said:
+                codes[ds, c] = False
+            continue
+        good, letters = con.execute(
+            f"SELECT avg(regexp_full_match({q(c)}, ?)::INT), avg((regexp_matches({q(c)}, '[A-Z]') AND NOT "
+            f"regexp_full_match({q(c)}, ?))::INT) FROM {q(ds)} WHERE {q(c)} IS NOT NULL",
+            [CODE, NOT_CODE],
+        ).fetchone()
+        if good >= 0.9 and (letters >= 0.9 or is_id):
+            codes[ds, c] = letters >= 0.9
+    if len(codes) < 2:
+        return []
+    cols = sorted(codes, key=lambda k: (-stats[k][2], k))
+    con.execute("CREATE TEMP TABLE _t_codes(k INT, v VARCHAR)")
+    for i, (ds, c) in enumerate(cols):
+        con.execute(f"INSERT INTO _t_codes SELECT DISTINCT {i}, {q(c)}::VARCHAR FROM {q(ds)} WHERE {q(c)} IS NOT NULL")
+    pairs = con.execute(
+        "SELECT s.k, o.k, count(*) FROM _t_codes s JOIN _t_codes o ON s.v=o.v AND o.k < s.k GROUP BY 1, 2 "
+        "HAVING count(*) >= 10 ORDER BY 3 DESC, 1, 2"
+    ).fetchall()
+    con.execute("DROP TABLE _t_codes")
+
+    @cache
+    def crowded(few: tuple, many: tuple) -> float:
+        """The share of any other numbers of this size that would be in the longer list by chance."""
+        of = lambda k: f"SELECT DISTINCT TRY_CAST({q(k[1])} AS DOUBLE) AS v FROM {q(k[0])}"
+        low, high, n = con.execute(
+            f"WITH f AS (SELECT quantile_cont(v, 0.05) AS low, quantile_cont(v, 0.95) AS high FROM ({of(few)})) "
+            f"SELECT any_value(low), any_value(high), count(v) FROM ({of(many)}), f WHERE v BETWEEN low AND high"
+        ).fetchone()
+        return n / (high - low + 1) if n else 1.0
+
+    def told(few: tuple, many: tuple, both: int) -> bool:
+        d = stats[few][2]
+        if codes[few] and codes[many] and both >= 20 and both >= 0.8 * d:
+            return True
+        if naming.agree(few[1], tag[few[0]], *many, tag[many[0]]) == 3 and both >= 0.5 * d:
+            return "BIGINT" not in (b.columns[few[0]][few[1]], b.columns[many[0]][many[1]]) or crowded(few, many) <= 0.3
+        numbered = all(naming.split(c, tag[ds])[1] for ds, c in (few, many))
+        return numbered and both >= 20 and both >= 0.6 * d and crowded(few, many) <= 0.15
+
+    # Columns already linked, directly or through a third, need no further link.
+    root: dict[tuple, tuple] = {}
+
+    def top(x: tuple) -> tuple:
+        while root.get(x, x) != x:
+            x = root[x]
+        return x
+
+    for r in rel:
+        root[top(r[:2])] = top(r[2:4])
+    out = []
+    for i, j, both in pairs:
+        (ds, c), (kd, kc) = few, many = cols[i], cols[j]
+        d = stats[few][2]
+        if ds == kd or top(few) == top(many) or not told(few, many, both):
+            continue
+        root[top(few)] = top(many)
+        orphans = con.execute(
+            f"SELECT count(*) FROM {q(ds)} WHERE {q(c)} IS NOT NULL AND {q(c)}::VARCHAR NOT IN "
+            f"(SELECT {q(kc)}::VARCHAR FROM {q(kd)} WHERE {q(kc)} IS NOT NULL)"
+        ).fetchone()[0]
+        said = f"{both:,} of {d:,} codes are in both lists. A code can repeat in each, so this matches rows but is not a key"
+        out.append((ds, c, kd, kc, both / d, orphans, "shared", said))
+    return out
+
+
 def _shared_values(b: Builder, stats: dict, keys: list[tuple[str, str]]) -> dict[tuple, list[tuple]]:
     """For each column, the keys that hold at least a tenth of a sample of its values. Every link worth having holds
     far more than that, and with hundreds of tables it saves comparing every column with every key in full."""
@@ -709,6 +794,7 @@ def relationships(b: Builder) -> None:
                 "Look for a missing file or an incomplete reference list.",
                 orphans,
             )
+    rel += _shared_codes(b, stats, tag, rel)
     con.execute(
         "CREATE TABLE _meta.relationships(from_table VARCHAR, from_column VARCHAR, to_table VARCHAR, "
         "to_column VARCHAR, inclusion DOUBLE, orphans BIGINT, kind VARCHAR, evidence VARCHAR)"

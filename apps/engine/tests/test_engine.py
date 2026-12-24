@@ -1729,6 +1729,25 @@ def test_standard_codes_link_tables_whatever_the_columns_are_called(tmp_path):
     ).fetchall()
 
 
+def test_lists_that_repeat_the_same_codes_are_linked_but_never_by_a_foreign_key(tmp_path):
+    code = [f"{i:02}/{i * 7:03}" for i in range(1, 41)]
+    fleet = "Fleet No,Month,Miles,Time\n" + "".join(
+        f"{c},{m},{i * 3 + m},{8 + i % 9}:15\n" for m in (1, 2) for i, c in enumerate(code)
+    )
+    sold = "Reason,Fleet No,Postcode,Time\n" + "".join(
+        f"Sold {k},{c},LS{i},{8 + i % 9}:15\n" for k in "ab" for i, c in enumerate(code[:20])
+    )
+    homes = "Tenant,Postcode\n" + "".join(f"Name {i},LS{i % 20}\n" for i in range(60))
+    ws, con = quick(tmp_path, {"fleet.csv": fleet, "sold.csv": sold, "homes.csv": homes})
+    shared = (
+        "SELECT from_table, from_column, to_table, to_column, inclusion FROM _meta.relationships WHERE kind='shared'"
+    )
+    assert con.execute(shared).fetchall() == [("sold", "fleet_no", "fleet", "fleet_no", 1.0)]
+    con.close()
+    with zipfile.ZipFile(export.export(ws, "sql")) as z:
+        assert "REFERENCES" not in z.read("database.sql").decode()
+
+
 def test_a_confirmed_change_of_layout_is_not_asked_about_again(tmp_path):
     def of(n: int, *cols: str) -> str:
         return ",".join(cols) + "\n" + "".join(",".join(f"{c[:2]}{n}{i}" for c in cols) + "\n" for i in range(1, 15))

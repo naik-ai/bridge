@@ -218,7 +218,7 @@ def _sql_rows(con: duckdb.DuckDBPyConnection, sql: Path, db: Path) -> Iterator[t
 def _sql(con: duckdb.DuckDBPyConnection, out: Path) -> None:
     """Standard SQL that creates and fills the tables, with keys and links, in an order that satisfies them."""
     tables = _schema(con)
-    rels = query.dicts(con.execute("SELECT * FROM _meta.relationships WHERE orphans=0"))
+    rels = query.dicts(con.execute("SELECT * FROM _meta.relationships WHERE orphans=0 AND kind!='shared'"))
     keys = {(d, c) for d, c in con.execute("SELECT dataset, col FROM _meta.columns WHERE is_key").fetchall()}
     order: list[str] = []
     while len(order) < len(tables):
@@ -336,7 +336,7 @@ def to_postgres(ws: Workspace, dsn: str, schema: str = "peter") -> dict[str, int
     con = query.connect(ws)
     try:
         tables = _schema(con)
-        rels = query.dicts(con.execute("SELECT * FROM _meta.relationships WHERE orphans=0"))
+        rels = query.dicts(con.execute("SELECT * FROM _meta.relationships WHERE orphans=0 AND kind!='shared'"))
         keys = {(d, c) for d, c in con.execute("SELECT dataset, col FROM _meta.columns WHERE is_key").fetchall()}
         keys |= {(r["to_table"], r["to_column"]) for r in rels if not r["to_column"].startswith("_")}
         done = {}

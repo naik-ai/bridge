@@ -201,7 +201,8 @@ NOISE = CURRENCY | {"the"}
 
 
 def phrase(header: str) -> str:
-    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", header)
+    # SchoolCode is two words, DfE and MoD are one
+    s = re.sub(r"(?<!\b[A-Z][a-z](?=[A-Z]\b))(?<=[a-z0-9])(?=[A-Z])", " ", header)
     s = re.sub(r"[^\w£$€]+|_", " ", s.lower(), flags=re.UNICODE).strip()
     words = [w for w in s.split() if w not in NOISE]
     return " ".join(words) or s

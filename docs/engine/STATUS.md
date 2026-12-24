@@ -3,7 +3,8 @@
 Turns a folder of messy files into a linked database that can be traced back to source cells. The engine is in
 `apps/engine`, the app in `apps/studio` and the installers in `apps/desktop`. It is separate from the cloud dashboard code in
 `apps/api` and `apps/web`. What was asked for and what proves it: [REQUIREMENTS.md](REQUIREMENTS.md).
-For the people who use it: [USER_GUIDE.md](USER_GUIDE.md).
+How it is built: [ARCHITECTURE.md](ARCHITECTURE.md). For the people who use it: [USER_GUIDE.md](USER_GUIDE.md).
+What is left to do: [BACKLOG.md](../../BACKLOG.md).
 
 ## Run it
 
@@ -72,25 +73,32 @@ and PDFs without a table.
 
 Two answer keys were written by a separate reviewer who saw the files and not the engine or its results
 (`evals/keys`, scored by `evals/grouping.py`). A third draw of 409 unseen files served for improving the engine. The key for
-the second draw was scored a few times along the way but only ever seen as totals, and nothing was tuned to it, so its
-figures are the ones to trust.
+the second draw was scored a few times along the way but only ever seen as totals, and grouping was never tuned to it,
+so its grouping figures are the ones to trust. Its links were opened in the end, as told below.
 
 | | Third draw, first run | Third draw, now | Second draw, before | Second draw, now |
 |---|---|---|---|---|
 | Files and sheets with data | 389 | 389 | 396 | 396 |
-| Pairs joined that belong together | 469 of 486 (96.5%) | 609 of 626 (97.3%) | 918 of 918 (100%) | 1,008 of 1,008 (100%) |
-| Pairs that belong together and were joined | 469 of 811 (57.8%) | 609 of 811 (75.1%) | 918 of 1,441 (63.7%) | 1,008 of 1,441 (70.0%) |
+| Pairs joined that belong together | 469 of 486 (96.5%) | 609 of 626 (97.3%) | 918 of 918 (100%) | 1,011 of 1,011 (100%) |
+| Pairs that belong together and were joined | 469 of 811 (57.8%) | 609 of 811 (75.1%) | 918 of 1,441 (63.7%) | 1,011 of 1,441 (70.2%) |
 | Lists kept in one table | 20 of 55 | 33 of 55 | 33 of 61 | 39 of 61 |
-| Links in the key that were found | 5 of 30 | 8 of 30 | 2 of 20 | 2 of 20 |
+| Links in the key that were found | 5 of 30 | 19 of 30 | 2 of 20 | 11 of 20 |
 
 So what is joined can be relied on, and three in ten pairs that belong together still stand apart, many of them offered as a
-question. Links are weak: most in the key run between lists in which the shared code repeats, which the engine does not link.
+question.
 The 17 wrong pairs are fines issued and fines paid (one table, with a column that says which) and community and leisure centres.
 
 What changed: headings that were renamed, shortened, given a prefix or put in another order are now matched one by one, by
 name and by what the columns hold, within one publisher's folder. Each such join is listed and can be undone. Amounts with
 and without tax are never matched. Doing this also uncovered 4,403 payments that had been counted twice, from a PDF and a
 CSV of one month.
+
+Links: most in the keys run between lists in which a shared code, such as a fleet or school number, repeats on both sides.
+Those are now found and called shared codes. They match rows, but are never exported as a foreign key. This was first built on
+the third draw, where it raised 8 links to 19. On the second draw it changed nothing: still 2 of 20. Only after its links
+were looked at, and numbers under different names were compared, did it reach 11. So **no figure for links here is from unseen
+data**, and a new draw is needed to have one. The keys do not count wrong links. Reading the shared links of the
+three draws one by one showed two kinds of mistake, row counters and map coordinates, which are now left out.
 
 ## Learning: files that arrive in four deliveries
 
@@ -213,7 +221,7 @@ No real accounting ledgers, invoices, manufacturing or human resources files wer
 |---|---|---|
 | Reading files and keeping every row | Ready | Handwriting, map outlines and pages drawn by scripts are listed, not read |
 | Grouping files into tables | Ready for supervised use | Joins are right; 3 in 10 pairs that belong together are not joined |
-| Links between tables | Needs work | Good on databases, weak on open data: 2 of 20 |
+| Links between tables | Ready for supervised use | Good on databases. On open data about half are found, not yet confirmed on unseen files |
 | Supplier names | Ready | 42 to 45% of the names of one company are joined; the rest are suggested |
 | Questions and learning | Ready | 4 urgent questions for 484 unseen files |
 | Exports, PostgreSQL | Ready | |
@@ -239,5 +247,4 @@ measured learning, the tables of supplier matches, mailboxes, Outlook and .doc f
 
 ## Next
 
-1. Tables laid out sideways, stations named only in a heading, map outlines.
-2. Links between lists in which the shared code repeats, and the pairs still not joined.
+See [BACKLOG.md](../../BACKLOG.md).
