@@ -243,7 +243,7 @@ def _other_excel(path: Path) -> dict[str, dict]:
         return out
     import xlrd
 
-    with open(os.devnull, "w") as quiet:
+    with open(os.devnull, "w", encoding="utf-8") as quiet:
         wb = xlrd.open_workbook(str(path), logfile=quiet)
     for s in wb.sheets():
         rows, errors = [], []

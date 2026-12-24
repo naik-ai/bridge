@@ -1,0 +1,121 @@
+name: engine
+on:
+  push:
+    paths: ["apps/engine/**", "apps/studio/**", "apps/desktop/**", ".github/workflows/engine.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install -e "apps/engine[dev]" pytest-xdist
+      - run: ruff check . && ruff format --check .
+        working-directory: apps/engine
+      - run: pytest -q -n auto
+        working-directory: apps/engine
+
+  databases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_HOST_AUTH_METHOD: trust }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env: { MARIADB_ROOT_PASSWORD: only-for-this-test, MARIADB_DATABASE: peter }
+        ports: ["3306:3306"]
+        options: --health-cmd "healthcheck.sh --connect" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install -e "apps/engine[dev]"
+      - run: pytest -q tests -k "postgres or mysql or database"
+        working-directory: apps/engine
+        env:
+          PETER_TEST_PG: postgresql://postgres@127.0.0.1:5432/postgres
+          PETER_TEST_MYSQL: mysql://root:only-for-this-test@127.0.0.1:3306/peter
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, name: mac-apple-silicon }
+          - { os: macos-15-intel, name: mac-intel }
+          - { os: windows-latest, name: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: npm install -g pnpm@10 && pnpm install --frozen-lockfile && pnpm build
+        working-directory: apps/studio
+      - run: pip install -e "apps/engine[desktop]"
+      - run: pyinstaller --noconfirm --log-level WARN peter.spec
+        working-directory: apps/desktop
+      - name: Make the disk image
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: |
+          mkdir image && cp -R dist/Peter.app image/ && ln -s /Applications image/Applications
+          hdiutil create -volname Peter -srcfolder image -ov -format UDZO Peter-${{ matrix.name }}.dmg
+      - name: Install from the disk image and check that it works
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: |
+          hdiutil attach Peter-${{ matrix.name }}.dmg -mountpoint /tmp/peter-image
+          cp -R /tmp/peter-image/Peter.app "$HOME/Peter.app"
+          "$HOME/Peter.app/Contents/MacOS/Peter" --check
+      - name: Make the installer
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DVersion=0.1.0 /O. installer.iss
+      - name: Install and check that it works
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        run: |
+          Start-Process .\Peter-windows-setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+          & "$env:LOCALAPPDATA\Programs\Peter\peter-check.exe" --check
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Peter-${{ matrix.name }}
+          path: |
+            apps/desktop/*.dmg
+            apps/desktop/*setup.exe
+          retention-days: 14
+
+  windows-arm:
+    needs: desktop
+    if: always()
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: Peter-windows }
+      - name: Install the same installer on a Windows ARM computer and check that it works
+        run: |
+          Start-Process .\Peter-windows-setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+          & "$env:LOCALAPPDATA\Programs\Peter\peter-check.exe" --check
+          exit $LASTEXITCODE

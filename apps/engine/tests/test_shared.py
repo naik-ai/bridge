@@ -27,7 +27,9 @@ def office(tmp_path):
     people["rival"] = join(acc.create_org("Birch", "rival@birch.test"), "Rival")
     org = {k: people[k].get("/api/account").json()["orgs"][0]["id"] for k in ("owner", "rival")}
     for role in ("viewer", "reviewer", "editor", "admin"):
-        r = people["owner"].post(f"/api/orgs/{org['owner']}/invites", json={"email": f"{role}@alder.test", "role": role})
+        r = people["owner"].post(
+            f"/api/orgs/{org['owner']}/invites", json={"email": f"{role}@alder.test", "role": role}
+        )
         people[role] = join(r.json()["token"], role.title())
     ws = {}
     for who, secret in (("owner", "alderstuff"), ("rival", "birchstuff")):
@@ -153,7 +155,9 @@ def test_signing_in(office, monkeypatch):
     c.post("/api/account/sign-out")
     assert c.get(f"/w/{ws['owner']}/api/state").status_code == 401
     for _ in range(accounts.TRIES):
-        assert c.post("/api/account/sign-in", json={"email": "admin@alder.test", "password": "wrong"}).status_code == 401
+        assert (
+            c.post("/api/account/sign-in", json={"email": "admin@alder.test", "password": "wrong"}).status_code == 401
+        )
     r = c.post("/api/account/sign-in", json={"email": "admin@alder.test", "password": PW})
     assert r.status_code == 401 and "15 minutes" in r.text
     later = time.time() + accounts.SESSION + 1

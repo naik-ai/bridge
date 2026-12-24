@@ -415,7 +415,7 @@ class Builder:
     # ---- 2. types ----------------------------------------------------------
     def type_columns(self) -> None:
         # A profile depends only on the stored file and the engine's own rules, so it is reused between builds.
-        rules = h(*(Path(m.__file__).read_text() for m in (typing_, regions)))
+        rules = h(*(Path(m.__file__).read_text(encoding="utf-8") for m in (typing_, regions)))
         sig = {p.id: h(rules, p.status_sql, p.region, self.per_grid[p.grid["id"]]) for p in self.parts}
         cache = {r["part"]: r for r in self.ws.rows("SELECT * FROM profiles")}
         todo = []

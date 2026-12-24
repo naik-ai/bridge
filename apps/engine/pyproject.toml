@@ -12,9 +12,11 @@ dependencies = [
   "rapidocr>=3.10", "onnxruntime>=1.20", "pypdfium2>=4", "pillow>=11",
 ]
 [project.optional-dependencies]
+desktop = ["pywebview>=5.3", "pyinstaller>=6.10"]
 dev = ["pytest>=8", "reportlab>=4", "nycflights13", "ruff", "moto[server]>=5"]
 [project.scripts]
 peter = "peter_engine.cli:main"
+peter-desktop = "peter_engine.desktop:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

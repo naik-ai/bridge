@@ -358,7 +358,7 @@ def _webxtract() -> Any:
     import brotli
     from py_mini_racer import MiniRacer
 
-    src = (Path(__file__).parent / "vendor/webxtract/webxtract-0.0.6.js").read_text()
+    src = (Path(__file__).parent / "vendor/webxtract/webxtract-0.0.6.js").read_text(encoding="utf-8")
     blobs = [
         [*brotli.decompress(base64.b64decode(b))] for b in re.findall(r'\w+\(Buffer\.from\("([A-Za-z0-9+/=]+)"', src)
     ]
