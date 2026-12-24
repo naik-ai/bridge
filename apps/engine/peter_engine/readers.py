@@ -5,10 +5,14 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
+import multiprocessing
+import os
 import re
 import zipfile
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -284,8 +288,11 @@ def from_doc(doc: Any, kind: str) -> list[Grid]:
 
 
 # ---- PDF -------------------------------------------------------------------
-def read_pdf(path: Path, ext: str) -> list[Grid]:
-    """Ruled tables cell by cell; pages without rules by where the words sit; scanned pages by reading the picture."""
+def _one_thread() -> None:
+    os.environ["PETER_OCR_THREADS"] = "1"
+
+
+def _pdf_pages(path: Path, first: int, count: int) -> tuple[dict, dict, list[int], list[int]]:
     import pdfplumber
 
     from . import layout
@@ -293,32 +300,58 @@ def read_pdf(path: Path, ext: str) -> list[Grid]:
     ruled: dict[int, list[tuple[list[list], list]]] = {}
     pages: dict[int, layout.Page] = {}
     scans, plain = [], []
+    with pdfplumber.open(path) as pdf:
+        for page in pdf.pages[first : first + count]:
+            no = page.page_number
+            if not page.chars:
+                if page.images:
+                    scans.append(no)
+                page.close()
+                continue
+            pages[no] = layout.text_page(page)
+            found = [
+                (t, x) for x in page.find_tables() if (t := x.extract(x_tolerance_ratio=0.2)) and max(map(len, t)) > 1
+            ]
+            if found:
+                w, h = float(page.width), float(page.height)
+                ruled[no] = [
+                    (t, [[round(float(v), 4) for v in (b[0] / w, b[1] / h, b[2] / w, b[3] / h)]
+                         for b in (r.bbox for r in x.rows)])
+                    for t, x in found
+                ]  # fmt: skip
+            elif layout.columns(layout.lines_of(pages[no])):
+                plain.append(no)
+            page.close()
+    for no in scans:
+        pages[no] = layout.picture_page(layout.pdf_picture(path, no), no)
+    return ruled, pages, scans, plain
+
+
+def read_pdf(path: Path, ext: str) -> list[Grid]:
+    """Ruled tables cell by cell; pages without rules by where the words sit; scanned pages by reading the picture."""
+    import pdfplumber
+
     try:
         with pdfplumber.open(path) as pdf:
             npages = len(pdf.pages)
-            for page in pdf.pages:
-                no = page.page_number
-                if not page.chars:
-                    if page.images:
-                        scans.append(no)
-                    page.close()
-                    continue
-                pages[no] = layout.text_page(page)
-                found = [(t, x) for x in page.find_tables() if (t := x.extract()) and max(map(len, t)) > 1]
-                if found:
-                    w, h = float(page.width), float(page.height)
-                    ruled[no] = [
-                        (t, [[round(float(v), 4) for v in (b[0] / w, b[1] / h, b[2] / w, b[3] / h)]
-                             for b in (r.bbox for r in x.rows)])
-                        for t, x in found
-                    ]  # fmt: skip
-                elif layout.columns(layout.lines_of(pages[no])):
-                    plain.append(no)
-                page.close()
+        if npages > 24 and (cores := min(os.cpu_count() or 1, 4)) > 1:
+            size = max(npages // (cores * 4), 6)
+            starts = range(0, npages, size)
+            try:
+                with ProcessPoolExecutor(cores, multiprocessing.get_context("spawn"), _one_thread) as pool:
+                    parts = list(pool.map(_pdf_pages, [path] * len(starts), starts, [size] * len(starts)))
+            except BrokenProcessPool:  # helpers could not start or ran out of memory: slower, but it still reads
+                parts = [_pdf_pages(path, 0, npages)]
+        else:
+            parts = [_pdf_pages(path, 0, npages)]
     except Exception as e:  # pdfminer raises many types on malformed input
         raise Unreadable(f"PDF could not be read: {e}") from e
-    for no in scans:
-        pages[no] = layout.picture_page(layout.pdf_picture(path, no), no)
+    ruled, pages, scans, plain = {}, {}, [], []
+    for r, p, s, n in parts:
+        ruled |= r
+        pages |= p
+        scans += s
+        plain += n
     # One method for a run of pages: a table that loses its lines after page one is still one table.
     if plain or scans:
         grids = _laid_out([pages[n] for n in sorted(pages)], "pdf", scans)

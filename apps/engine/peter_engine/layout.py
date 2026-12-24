@@ -25,6 +25,7 @@ class Word:
     bottom: float
     sure: float = 1.0
     chars: list[tuple[str, float, float]] = field(default_factory=list)  # (character, x0, x1) when known
+    spaced: bool | None = None  # is there a stored space before it? None when the file does not say
 
 
 @dataclass
@@ -48,6 +49,7 @@ class Row:
 class Line:
     page: Page
     words: list[Word]
+    spans: list[tuple[float, float]] | None = None
 
     @property
     def top(self) -> float:
@@ -74,10 +76,17 @@ def lines_of(page: Page) -> list[Line]:
 
 def _spans(line: Line) -> list[tuple[float, float]]:
     """Stretches of ink, joining words that are only a space apart."""
+    if line.spans is None:
+        line.spans = _find_spans(line)
+    return line.spans
+
+
+def _find_spans(line: Line) -> list[tuple[float, float]]:
     height = statistics.median(w.bottom - w.top for w in line.words)
     out: list[list[float]] = []
     for w in line.words:
-        if out and w.x0 - out[-1][1] < (0.45 if w.chars else 0.2) * height:  # a scan's words come in phrases
+        most = {None: 0.45 if w.chars else 0.2, True: 1.0, False: 0.1}[w.spaced]  # a scan's words come in phrases
+        if out and w.x0 - out[-1][1] < most * height:
             out[-1][1] = max(out[-1][1], w.x1)
         else:
             out.append([w.x0, w.x1])
@@ -105,8 +114,10 @@ def _aligned(lines: list[Line]) -> list[float]:
     for ln in lines:
         k = BINS / ln.page.width
         for prev, w in zip(ln.words, ln.words[1:]):
+            if w.spaced:
+                continue
             gap = (w.x0 - prev.x1) / max(w.bottom - w.top, 1e-6)
-            fact = (w.x0 * k, gap, _numeric(prev.text) != _numeric(w.text))
+            fact = (w.x0 * k, gap, w.spaced is False or _numeric(prev.text) != _numeric(w.text))
             starts.setdefault(round(w.x0 * k), []).append(fact)
             if FIGURE.match(w.text):
                 ends.setdefault(round(w.x1 * k), []).append(fact)
@@ -169,6 +180,18 @@ def columns(lines: list[Line]) -> list[float]:
                 cols.sort()
             elif len(over) == 1 and (over[0] == 0 or a > cols[over[0] - 1][1]):
                 cols[over[0]][0] = min(cols[over[0]][0], a)
+        # Numbers set right and words set left in one column look like two; one heading and never both filled says one.
+        filled = [{sum(c[0] <= a + 1.5 for c in cols) - 1 for a, _ in sp} for sp in spans]
+        i = 0
+        while i + 1 < len(cols):
+            left, right = (sum(j in f for f in filled) for j in (i, i + 1))
+            both = sum(i in f and i + 1 in f for f in filled)
+            shared = any(a < cols[i][1] and b > cols[i + 1][0] + 0.5 * height for a, b in rows[0][1])
+            if shared and left and right and both <= 0.01 * min(left, right):
+                cols[i : i + 2] = [[cols[i][0], cols[i + 1][1]]]
+                filled = [{j - (j > i) for j in f} for f in filled]
+            else:
+                i += 1
     return [c[0] for c in cols]
 
 
@@ -206,6 +229,10 @@ def _cells(line: Line, edges: list[float]) -> tuple[list[str | None], list[float
             home = first
             if title:
                 home = at(next(a for a, b in reversed(spans) if a <= w.x0 * k + 1e-6) / k)
+            elif heading:
+                a, b = next((a, b) for a, b in reversed(spans) if a <= w.x0 * k + 1e-6)
+                stops = [*edges[1:], BINS]
+                home = max(range(len(edges)), key=lambda i: min(b, stops[i]) - max(a, edges[i]))
             elif whole:
                 home = at((w.x0 + w.x1) / 2)
             parts[home].append((w.text, w.x0, w.x1))
@@ -229,18 +256,18 @@ def tables(pages: list[Page]) -> list[list[Row]]:
     groups: list[tuple[list[Line], list[float]]] = []
     while by_page:
         # The longest run of pages from here that shares one set of columns.
-        size = len(by_page)
-        while True:
-            run = by_page[:size]
-            lines = [x for _, ln in run for x in ln]
-            edges = columns(lines)
-            own = columns(run[0][1])
-            if size == 1:
-                break
-            same = all(abs(p.width - run[0][0].width) < 2 or p.no != run[0][0].no and p.turned for p, _ in run)
-            if same and len(edges) >= 2 and len(edges) >= 0.6 * len(own) and all(_fits(ln, edges) for _, ln in run):
-                break
-            size = max(size // 2, 1)
+        size, edges = 1, columns(by_page[0][1])
+        own, bad, step = edges, len(by_page) + 1, len(by_page)
+        while size + 1 < bad and len(own) >= 2:
+            run = by_page[:step]
+            got = columns([x for _, ln in run for x in ln])
+            same = all(abs(p.width - run[0][0].width) < 2 or p.turned for p, _ in run)
+            if same and len(got) >= 2 and len(got) >= 0.6 * len(own) and all(_fits(ln, got) for _, ln in run):
+                size, edges = step, got
+            else:
+                bad = step
+            step = min(size * 2, (size + bad) // 2) if size * 2 < bad else (size + bad) // 2
+        lines = [x for _, ln in by_page[:size] for x in ln]
         if groups and len(edges) < 2:  # a page of prose stays with the table before it as plain lines
             seen, known = groups[-1]
             if len(known) >= 2 and _fits(lines, known):
@@ -325,6 +352,7 @@ def _join_wrapped(rows: list[Row]) -> list[Row]:
         return rows
     n = len(rows[0].cells)
     always = [i for i in range(n) if sum(r.cells[i] is not None for r in full) >= 0.9 * len(full)]
+    figures = {i for i in always if not _wordy(full, i)}
     steps = [b.box[1] - a.box[1] for a, b in zip(full, full[1:]) if a.page == b.page and b.box[1] > a.box[1]]
     step = statistics.median(steps) if steps else 0
     out: list[Row] = []
@@ -336,7 +364,7 @@ def _join_wrapped(rows: list[Row]) -> list[Row]:
             and len(always) >= 2
             and last.page == r.page
             and sum(c is not None for c in last.cells) >= 3
-            and not any(i in always and not _wordy(full, i) for i in filled)
+            and not any(i in figures for i in filled)
             and sum(i in always for i in filled) < len(always)
             and all(last.cells[i] is not None for i in filled)
             and all(not re.search(r"\d{3}|total", r.cells[i] or "", re.I) for i in filled)
@@ -359,10 +387,19 @@ def _wordy(rows: list[Row], i: int) -> bool:
 
 # ---- pages with a text layer -------------------------------------------------
 def text_page(page: Any) -> Page:
+    # Most files store the spaces inside a cell and none between cells, which settles where a cell ends.
+    before = {id(c): p for p, c in zip(page.chars, page.chars[1:])}
+    spaces = sum(c["text"] == " " for c in page.chars)
+    known = spaces > 0.02 * len(page.chars)
     words = []
-    for w in page.extract_words(return_chars=True, use_text_flow=False, keep_blank_chars=False):
+    for w in page.extract_words(return_chars=True, x_tolerance_ratio=0.2):
         chars = [(c["text"], c["x0"], c["x1"]) for c in w["chars"]]
-        words.append(Word(w["text"], w["x0"], w["x1"], w["top"], w["bottom"], chars=chars))
+        p = before.get(id(w["chars"][0]))
+        near = p is not None and p["text"] == " " and abs(w["x0"] - p["x1"]) < 0.5 * (w["bottom"] - w["top"])
+        near = near and abs(p["top"] - w["top"]) < 0.5 * (w["bottom"] - w["top"])
+        words.append(
+            Word(w["text"], w["x0"], w["x1"], w["top"], w["bottom"], chars=chars, spaced=near if known else None)
+        )
     return Page(page.page_number, float(page.width), float(page.height), words)
 
 
