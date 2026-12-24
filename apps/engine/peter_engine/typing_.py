@@ -63,6 +63,8 @@ MACROS = [
     "THEN try_cast(trim(x) AS TIMESTAMP) END)",  # offsets are converted to UTC
     f"CREATE OR REPLACE TEMP MACRO d_dmy(x) AS coalesce(try_strptime(trim(x), {_fmts(DMY)}), d_iso(x))",
     f"CREATE OR REPLACE TEMP MACRO d_mdy(x) AS coalesce(try_strptime(trim(x), {_fmts(MDY)}), d_iso(x))",
+    r"CREATE OR REPLACE TEMP MACRO d_serial(x) AS CASE WHEN regexp_full_match(trim(x), '[2-6]\d{4}') "
+    "THEN (DATE '1899-12-30' + trim(x)::INT)::TIMESTAMP END",
     f"CREATE OR REPLACE TEMP MACRO blank(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS})",
     f"CREATE OR REPLACE TEMP MACRO blank_typed(x) AS (x IS NULL OR lower(trim(x)) IN {NULLS_TYPED})",
 ]
@@ -82,6 +84,9 @@ NUMBER_METRICS = {
     "comma": "{k} AND {c} IS NOT NULL",
     "frac": "{k} AND regexp_matches({p}, '[.eE]')",
     "exp": "regexp_matches({p}, '[eE]')",
+    # Written with an exponent and not exact at four decimals. 9.09E-13 is what Excel leaves of a zero.
+    "far": "regexp_matches({p}, '[eE]') AND (abs(try_cast({p} AS DOUBLE)) >= 1e15 "
+    "OR abs(try_cast({p} AS DOUBLE) - round(try_cast({p} AS DOUBLE), 4)) > 1e-7)",
     "part": "regexp_matches({p}, '[.eE]') AND try_cast({p} AS DOUBLE) % 1 <> 0",
     # More than 4 decimals that mean something. Excel stores 929548.94 as 929548.9400000003, which does not count.
     "fine": r"regexp_matches({p}, '\.\d{{5,}}') AND abs(try_cast({p} AS DOUBLE) - round(try_cast({p} AS DOUBLE), 4)) > 1e-7",
@@ -90,6 +95,7 @@ DATE_METRICS = {
     "dmy": "{k} AND {d} IS NOT NULL",
     "mdy": "{k} AND {m} IS NOT NULL",
     "slashed": "regexp_matches(trim({v}), '" + SLASHED.replace("{", "{{").replace("}", "}}") + "')",
+    "serial": "{k} AND regexp_full_match(trim({v}), '[2-6]\\d{{4}}')",  # Excel's day number
     "timed": "{d}::TIME != TIME '00:00:00' OR {m}::TIME != TIME '00:00:00'",
 }
 SAMPLE = 3000
@@ -99,8 +105,9 @@ def profile(con, table: str, cols: list[str], rows: int) -> list[dict]:
     """Count how each column's values convert. Small tables take one query. Columns of large tables are screened on
     an even sample, and only the conversions that could apply are then run in full, over distinct values."""
     if rows <= 2 * SAMPLE:
-        return _count(con, table, cols, "1", [NUMBER_METRICS, DATE_METRICS])
-    out = []
+        out = _count(con, table, cols, "1", [NUMBER_METRICS, DATE_METRICS])
+        return [_serials(con, table, c, s) for c, s in zip(cols, out)]
+    out: list[dict] = []
     for col in cols:
         s = _count(con, table, [col], "1", [NUMBER_METRICS, DATE_METRICS], f" WHERE _row % {rows // SAMPLE} = 0")[0]
         groups = [NUMBER_METRICS, DATE_METRICS]
@@ -110,8 +117,21 @@ def profile(con, table: str, cols: list[str], rows: int) -> list[dict]:
             if not groups and s["bool"] < s["n"]:
                 out.append(s)
                 continue
-        out += _count(con, f"(SELECT {col}, count(*) AS n FROM {table} GROUP BY 1)", [col], "n", groups)
+        full = _count(con, f"(SELECT {col}, count(*) AS n FROM {table} GROUP BY 1)", [col], "n", groups)
+        out.append(_serials(con, table, col, full[0]))
     return out
+
+
+def _serials(con, table: str, c: str, s: dict) -> dict:
+    """Day numbers among real dates are dates too, when nearly all fall in the same period as the written ones."""
+    if s["serial"] and max(s["dmy"], s["mdy"]) >= 0.5 * s["n"]:
+        read = "d_dmy" if s["dmy"] >= s["mdy"] else "d_mdy"
+        inside = con.execute(
+            f"WITH w AS (SELECT min({read}({c})) - INTERVAL 31 DAY AS a, max({read}({c})) + INTERVAL 31 DAY AS b "
+            f"FROM {table}) SELECT count(*) FILTER (d_serial({c}) BETWEEN a AND b) FROM {table}, w"
+        ).fetchone()[0]
+        s["serial_dates"] = s["serial"] if inside >= 0.95 * s["serial"] else 0
+    return s
 
 
 def _count(con, source: str, cols: list[str], weight: str, groups: list[dict], where: str = "") -> list[dict]:
@@ -146,6 +166,11 @@ def decide(p: dict, header: str) -> Kind:
     n = p["n"]
     if not n:
         return Kind("empty")
+    if serial := p.get("serial_dates"):
+        rest = decide(p | {"n": n - serial, "serial_dates": 0}, header)
+        if rest.kind in ("date", "timestamp") and rest.fmt != "ambiguous":
+            rest.fmt += "+serial"
+        return rest
     if max(p["dmy"], p["mdy"]) >= THRESHOLD * n:
         kind = "timestamp" if p["timed"] else "date"
         if not p["slashed"]:
@@ -164,7 +189,7 @@ def decide(p: dict, header: str) -> Kind:
         if not p["frac"] and not p["money"]:
             return Kind("integer", "dot", clean=p["dot"] == n)
         return Kind(
-            "decimal" if (p["scale"] <= 4 or not p["fine"]) and not p["exp"] else "double",
+            "decimal" if (p["scale"] <= 4 or not p["fine"]) and not p["far"] else "double",
             "dot",
             p["scale"],
             p["dot"] == n,
@@ -187,6 +212,9 @@ def cast_sql(c: str, k: Kind, target: str) -> str:
     if target in ("DATE", "TIMESTAMP"):
         if k.fmt == "ambiguous":
             return f"d_iso({c})::{target}"
+        if k.fmt.endswith("+serial"):
+            plain = cast_sql(c, Kind(k.kind, k.fmt.removesuffix("+serial")), target)
+            return f"coalesce({plain}, d_serial({c})::{target})"
         return f"{ {'mdy': 'd_mdy', 'dmy': 'd_dmy'}.get(k.fmt, 'd_iso') }({c})::{target}".replace(" ", "")
     if target == "BOOLEAN":
         return (

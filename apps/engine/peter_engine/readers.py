@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import re
 import zipfile
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
@@ -292,6 +293,31 @@ def _one_thread() -> None:
     os.environ["PETER_OCR_THREADS"] = "1"
 
 
+def _cell_texts(table, near: float) -> list[list[str | None]]:
+    """What pdfplumber's Table.extract returns, looking only at the characters level with each row. The library looks
+    through the whole page for every row, which takes minutes on a page with hundreds of them."""
+    from pdfplumber.utils import extract_text
+
+    chars = sorted(table.page.chars, key=lambda c: c["top"] + c["bottom"])
+    mids = [(c["top"] + c["bottom"]) / 2 for c in chars]
+    order = {id(c): i for i, c in enumerate(table.page.chars)}
+    out: list[list[str | None]] = []
+    for row in table.rows:
+        _, top, _, bottom = row.bbox
+        level = chars[bisect_left(mids, top) : bisect_left(mids, bottom)]
+        level.sort(key=lambda c: order[id(c)])
+        texts: list[str | None] = []
+        for cell in row.cells:
+            if cell is None:
+                texts.append(None)
+                continue
+            x0, a, x1, b = cell
+            mine = [c for c in level if x0 <= (c["x0"] + c["x1"]) / 2 < x1 and a <= (c["top"] + c["bottom"]) / 2 < b]
+            texts.append(extract_text(mine, x_tolerance_ratio=0.2, y_tolerance=near) if mine else "")
+        out.append(texts)
+    return out
+
+
 def _pdf_pages(path: Path, first: int, count: int) -> tuple[dict, dict, list[int], list[int]]:
     import pdfplumber
 
@@ -309,9 +335,9 @@ def _pdf_pages(path: Path, first: int, count: int) -> tuple[dict, dict, list[int
                 page.close()
                 continue
             pages[no] = layout.text_page(page)
-            found = [
-                (t, x) for x in page.find_tables() if (t := x.extract(x_tolerance_ratio=0.2)) and max(map(len, t)) > 1
-            ]
+            near = layout.tolerance(page)
+            close = {f"{k}_tolerance": near for k in ("snap", "join", "intersection")} if near < 3 else {}
+            found = [(t, x) for x in page.find_tables(close) if (t := _cell_texts(x, near)) and max(map(len, t)) > 1]
             if found:
                 w, h = float(page.width), float(page.height)
                 ruled[no] = [

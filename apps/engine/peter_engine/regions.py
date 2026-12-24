@@ -226,6 +226,11 @@ def row_status_sql(r: Region, sum_rows: list[int], header: list[str | None] | No
     # Sparse as well as labelled: "Total Gas & Power Ltd" is a real supplier, not a total.
     parts.append(f"WHEN ({filled}) <= {half + 1} AND ({any_total}) THEN 'total'")
     parts.append(f"WHEN ({filled}) <= {half} AND regexp_matches(lower({first}), '\\stotal$') THEN 'total'")
+    if len(cs) > 4:  # further along the row only a bare label counts, on a row with little else in it
+        bare = " OR ".join(
+            f"regexp_full_match(lower(trim({c})), '((sub|grand|overall)[\\s-]*)?totals?\\s*[:=]?')" for c in cs[4:]
+        )
+        parts.append(f"WHEN ({filled}) <= {min(half, 3)} AND ({bare}) THEN 'total'")
     if sum_rows:
         parts.append(f"WHEN _row IN ({','.join(map(str, sum_rows))}) AND ({filled}) <= {half} THEN 'total'")
     if len(cs) >= 3:

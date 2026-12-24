@@ -4,7 +4,8 @@ import json
 import os
 import sys
 import zipfile
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -213,6 +214,40 @@ def test_exports_are_complete_and_inert(tmp_path):
     assert next(c for c in cells if c.value == "=1+1").data_type == "s"
     with zipfile.ZipFile(export.export(ws, "csv")) as z:
         assert {f"{t}.csv", "DATA_DICTIONARY.md"} <= set(z.namelist())
+
+
+def test_total_label_far_along_the_row_is_not_a_payment(tmp_path):
+    rows = "".join(f"D,X,Y,R{i},Firm {i},{i}00.50,0{i}/06/2014\n" for i in range(1, 8))
+    _, con = quick(tmp_path, {"a.csv": "Dir,Dept,Kind,Ref,Vendor,Amount,Date\n" + rows + ',,,,Total,"2,803.50",\n'})
+    assert con.execute(f"SELECT count(*), sum(amount) FROM {only(con)}").fetchone() == (7, Decimal("2803.50"))
+
+
+def test_excel_day_numbers_among_dates(tmp_path):
+    rows = [f"A{i},{i:02}/06/2015,{i}.5" for i in range(1, 21)] + ["B1,42157,1E1", "B2,42160,9.09495E-13"]
+    _, con = quick(tmp_path, {"a.csv": "Ref,Paid Date,Amount\n" + "\n".join(rows) + "\n"})
+    got = con.execute(f"SELECT payment_date, amount FROM {only(con)} WHERE ref LIKE 'B%' ORDER BY ref").fetchall()
+    assert got == [(date(2015, 6, 2), Decimal(10)), (date(2015, 6, 5), Decimal(0))]
+
+
+def test_sheet_printed_in_strips_is_one_table(tmp_path):
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+
+    from peter_engine import readers
+
+    c = canvas.Canvas(str(tmp_path / "wide.pdf"), pagesize=landscape(A4))
+    left = [("Supplier", "Reference", "Dept")] + [(f"Firm {i}", f"R{1000 + i}", "Roads") for i in range(50)]
+    right = [("Paid", "Amount", "Purpose")] + [(f"{i % 28 + 1:02}/03/2026", f"{i * 7}.25", "Repair") for i in range(50)]
+    for strip in (left, right, [("Note",)] + [(f"n{i}",) for i in range(50)]):
+        for page in (strip[:31], strip[31:]):
+            c.setFont("Helvetica", 8)
+            for n, r in enumerate(page):
+                for x, v in zip((40, 300, 560), r):
+                    c.drawString(x, 540 - 15 * n, v)
+            c.showPage()
+    c.save()
+    (g,) = readers.read_pdf(tmp_path / "wide.pdf", "pdf")
+    assert g.rows == [[*a, *b, "Note" if n == 0 else f"n{n - 1}"] for n, (a, b) in enumerate(zip(left, right))]
 
 
 def test_every_export_reads_back_the_same(tmp_path, monkeypatch):

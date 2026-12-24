@@ -60,6 +60,12 @@ class Line:
         return max(w.bottom for w in self.words)
 
 
+def tolerance(page) -> float:
+    """How far apart the tops of one line's characters may be: spreadsheets are sometimes printed a point high."""
+    heights = [c["bottom"] - c["top"] for c in page.chars]
+    return min(3.0, 0.35 * statistics.median(heights)) if heights else 3.0
+
+
 def lines_of(page: Page) -> list[Line]:
     out: list[list[Word]] = []
     for w in sorted(page.words, key=lambda w: ((w.top + w.bottom) / 2, w.x0)):
@@ -180,6 +186,17 @@ def columns(lines: list[Line]) -> list[float]:
                 cols.sort()
             elif len(over) == 1 and (over[0] == 0 or a > cols[over[0] - 1][1]):
                 cols[over[0]][0] = min(cols[over[0]][0], a)
+        # A heading set left over numbers set right: neither its place nor theirs has the other.
+        i = 0
+        while i + 1 < len(cols):
+            a, b = cols[i]
+            own = [{sum(c[0] <= x + 1.5 for c in cols) - 1 for x, _ in sp} for sp in spans]
+            alone = sum(i in f for f in own)  # only the odd long number reaches back under the heading
+            empty = alone <= 0.05 * len(own) and not any(i in f and i + 1 in f for f in own)
+            named = any(s < cols[i + 1][1] and e > cols[i + 1][0] for s, e in rows[0][1])
+            if empty and not named and any(s < b and e > a for s, e in rows[0][1]):
+                cols[i : i + 2] = [[a, cols[i + 1][1]]]
+            i += 1
         # Numbers set right and words set left in one column look like two; one heading and never both filled says one.
         filled = [{sum(c[0] <= a + 1.5 for c in cols) - 1 for a, _ in sp} for sp in spans]
         i = 0
@@ -251,6 +268,88 @@ def _cells(line: Line, edges: list[float]) -> tuple[list[str | None], list[float
 
 
 def tables(pages: list[Page]) -> list[list[Row]]:
+    return strips(pages) or _tables(pages)
+
+
+def strips(pages: list[Page]) -> list[list[Row]] | None:
+    """A spreadsheet too wide for the paper is printed in strips: every page of its left columns, then every page of the
+    next ones. The strips are put side by side only when each line of each strip stands level with a line of the first."""
+    if len(pages) < 2 or any(p.turned or not p.words for p in pages):
+        return None
+    first = lines_of(pages[0])
+    at = next((ln for ln in first if len(_spans(ln)) >= 3), None)
+    if at is None or not _heading(at):
+        return None
+    off = 0.3 * statistics.median(w.bottom - w.top for w in at.words)
+    top = lambda p: min(p.words, key=lambda w: w.top)
+    words = lambda ln: " ".join(w.text for w in ln.words)
+    heads = {0: words(at)}
+    for i, p in enumerate(pages[1:], 1):
+        if (p.width, p.height) != (pages[0].width, pages[0].height):
+            return None
+        if abs(top(p).top - at.top) <= off and _heading(ln := lines_of(p)[0]):
+            heads[i] = words(ln)
+    for size in heads:
+        starts = range(0, len(pages), size) if size else []
+        if 2 <= len(starts) <= 12 and len({heads.get(i, heads[0]) for i in starts}) == len(starts):
+            if got := _side_by_side(pages, list(starts), size, off):
+                return [got]
+    return None
+
+
+def _side_by_side(pages: list[Page], starts: list[int], size: int, off: float) -> list[Row] | None:
+    lines = [lines_of(p) for p in pages]
+    if len(lines[size - 1]) < 2 and size > 1:
+        return None
+    # The first strip's last page must be as short as some other's, or the pages do not run in step.
+    ends = [max(ln.bottom for ln in lines[s + size - 1]) for s in starts if s + size <= len(pages)]
+    if len(ends) < 2 or min(abs(ends[0] - e) for e in ends[1:]) > off:
+        return None
+    made = []
+    for s in starts:
+        got = _tables(pages[s : s + size])
+        if not got:  # a strip of one column
+            got = [
+                [_row([ln], [" ".join(w.text for w in ln.words)], [min(w.sure for w in ln.words)]) for ln in part]
+                for part in [[ln for some in lines[s : s + size] for ln in some]]
+            ]
+        if len(got) != 1:
+            return None
+        made.append(got[0])
+    index = {p.no: i for i, p in enumerate(pages)}
+    height = pages[0].height
+    level: dict[int, list[tuple[float, list[Row | None]]]] = {}
+    for r in made[0]:
+        level.setdefault(index[r.page], []).append((r.box[1] * height, [r]))
+    alone = 0
+    for n, (s, rows) in enumerate(zip(starts[1:], made[1:]), 1):
+        for r in rows:
+            y = r.box[1] * height
+            here = level.setdefault(index[r.page] - s, [])
+            near = min(here, key=lambda b: abs(b[0] - y), default=None)
+            if near is None or abs(near[0] - y) > off:
+                alone += 1  # such as a total under the last row, printed in this strip only
+                near = (y, [])
+                here.append(near)
+            elif len(near[1]) > n:
+                return None
+            near[1].extend([None] * (n - len(near[1])))
+            near[1].append(r)
+    if alone > max(3, 0.001 * sum(map(len, made[1:]))):
+        return None
+    widths = [len(rows[0].cells) for rows in made]
+    out = []
+    for i in sorted(level):
+        for _, got in sorted(level[i], key=lambda b: b[0]):
+            got = got + [None] * (len(starts) - len(got))
+            cells = [c for x, n in zip(got, widths) for c in (x.cells if x else [None] * n)]
+            sure = [c for x, n in zip(got, widths) for c in (x.sure if x else [1.0] * n)]
+            some = next(x for x in got if x)
+            out.append(Row(some.page, cells, sure, some.box))
+    return out
+
+
+def _tables(pages: list[Page]) -> list[list[Row]]:
     """One list of rows per table. Every word of every page lands in some row, so nothing is dropped unseen."""
     by_page = [(p, ln) for p, ln in ((p, lines_of(p)) for p in pages) if ln]
     groups: list[tuple[list[Line], list[float]]] = []
@@ -290,14 +389,18 @@ def tables(pages: list[Page]) -> list[list[Row]]:
                 sure = [min(x.sure for ln in some for x in ln.words)] * len(edges)
             else:
                 cells, sure = _cells(lines[i], edges)
-            w, h = some[0].page.width, some[0].page.height
-            words = [x for ln in some for x in ln.words]
-            box = (min(x.x0 for x in words) / w, some[0].top / h, max(x.x1 for x in words) / w)
-            box = (*box, max(ln.bottom for ln in some) / h)
-            rows.append(Row(some[0].page.no, cells, sure, tuple(round(v, 4) for v in box)))
+            rows.append(_row(some, cells, sure))
             i += n
         out.append(_join_wrapped(rows))
     return out
+
+
+def _row(some: list[Line], cells: list[str | None], sure: list[float]) -> Row:
+    w, h = some[0].page.width, some[0].page.height
+    words = [x for ln in some for x in ln.words]
+    box = (min(x.x0 for x in words) / w, some[0].top / h, max(x.x1 for x in words) / w)
+    box = (*box, max(ln.bottom for ln in some) / h)
+    return Row(some[0].page.no, cells, sure, tuple(round(v, 4) for v in box))
 
 
 def _ink(lines: list[Line], edges: list[float]) -> list[tuple[float, float]]:
@@ -392,7 +495,7 @@ def text_page(page: Any) -> Page:
     spaces = sum(c["text"] == " " for c in page.chars)
     known = spaces > 0.02 * len(page.chars)
     words = []
-    for w in page.extract_words(return_chars=True, x_tolerance_ratio=0.2):
+    for w in page.extract_words(return_chars=True, x_tolerance_ratio=0.2, y_tolerance=tolerance(page)):
         chars = [(c["text"], c["x0"], c["x1"]) for c in w["chars"]]
         p = before.get(id(w["chars"][0]))
         near = p is not None and p["text"] == " " and abs(w["x0"] - p["x1"]) < 0.5 * (w["bottom"] - w["top"])

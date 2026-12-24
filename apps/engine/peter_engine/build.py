@@ -655,7 +655,7 @@ class Builder:
             amb = [m for m in members if m.kinds[i].fmt == "ambiguous"]
             if not amb:
                 continue
-            known = {m.kinds[i].fmt for m in members} & {"dmy", "mdy"}
+            known = {m.kinds[i].fmt.removesuffix("+serial") for m in members} & {"dmy", "mdy"}
             forced = self.dec["date_order"].get(f"{fam}|{key}") or self.dec["date_order"].get("*")
             order = forced or (known.pop() if len(known) == 1 else None)
             for m in amb:
