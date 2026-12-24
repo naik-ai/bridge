@@ -519,6 +519,7 @@ def _registry(b: Builder, reg: str, norm) -> None:
 
 
 CODE = r"[A-Z0-9][A-Z0-9/._-]{1,19}|https?://\S+[0-9]"  # what an identifier looks like: one word, capitals and digits
+COUNTERS = {"object", "row", "record", "fid", "gid", "x", "y"}  # what a mapping tool numbers its rows or places by
 NOT_CODE = r"[0-9.,]+%?|[0-9]{1,2}[:.][0-9]{2}.*|[0-9]{1,4}[/.-][0-9]{1,2}[/.-][0-9]{1,4}"  # sums, times and dates
 
 
@@ -533,7 +534,7 @@ def _shared_codes(b: Builder, stats: dict, tag: dict, rel: list[tuple]) -> list[
         if not 10 <= d <= 200_000 or (w or 0) > 120 or NAMELESS.fullmatch(c) or c in PERIODS:
             continue
         said, is_id = naming.split(c, tag[ds])
-        if {"postcode", "zip", "of", "total"} & set(said) or set(said) <= {"object", "row", "record", "fid", "gid", "x", "y"}:
+        if {"postcode", "zip", "of", "total"} & set(said) or set(said) <= COUNTERS:
             continue  # where something is, or how many there are, not which one it is
         if b.columns[ds][c] == "BIGINT":
             if is_id and said:
