@@ -139,6 +139,39 @@ def test_mail_attachments_and_database_files(tmp_path):
     assert sorted(t["rows"] for t in query.tables(con) if not t["derived"]) == [5, 6, 8]
 
 
+def test_a_saved_mailbox(tmp_path):
+    """Two months of one report under one name, and one of them inside a forwarded message."""
+    import mailbox
+
+    def mail(body, wrap=False):
+        m = EmailMessage()
+        m["Subject"], m["From"] = "Report", "a@example.org"
+        m.set_content("From here on, see attached")  # a line that could be taken for the next message
+        m.add_attachment(body, maintype="text", subtype="csv", filename="report.csv")
+        if not wrap:
+            return m
+        outer = EmailMessage()
+        outer["Subject"], outer["From"] = "Fwd: Report", "b@example.org"
+        outer.set_content("From here on, see below")
+        outer.add_attachment(m)
+        return outer
+
+    box = mailbox.mbox(tmp_path / "all.mbox")
+    box.add(mail(CSV.encode()))
+    box.add(mail(CSV.replace("R", "S").replace("Sef", "Ref").encode(), wrap=True))
+    box.close()
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "all.mbox")
+    build.update(ws)
+    status = {s["path"]: s["status"] for s in ws.rows("SELECT path, status FROM sources")}
+    assert status == {
+        "all.mbox": "archive",
+        "all.mbox!message 1/report.csv": "parsed",
+        "all.mbox!message 2/report.csv": "parsed",
+    }
+    assert sum(t["rows"] for t in query.tables(query.connect(ws)) if not t["derived"]) == 16
+
+
 def database(tmp_path, url, secret, run, quoted):
     run("DROP TABLE IF EXISTS peter_orders")
     run("CREATE TABLE peter_orders(id INT PRIMARY KEY, customer VARCHAR(40), amount DECIMAL(10,2), placed DATE)")
