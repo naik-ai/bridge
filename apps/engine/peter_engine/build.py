@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import combinations
+from itertools import chain, combinations
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 
 from . import changes, contracts, entities, intake, quality, readers, regions, register, semantics, typing_
 from .store import Workspace, now
-from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
+from .typing_ import MACROS, SAMPLE, Kind, cast_sql, combine, decide, profile, profile_many
 
 MERGE_AT, SUGGEST_AT, OVERLAP_AT = 0.6, 0.35, 0.8
 
@@ -428,21 +428,42 @@ class Builder:
         if todo:
             local = threading.local()
 
-            def work(p: Part) -> tuple:
+            def connection():
                 if not hasattr(local, "con"):
                     local.con = self.con.cursor()
                     for m in MACROS:
                         local.con.execute(m)
-                con = local.con
-                con.execute(f"CREATE OR REPLACE TEMP TABLE body AS FROM {self.body(p)}")
-                counts = dict(con.execute("SELECT _status, count(*) FROM body GROUP BY 1").fetchall())
-                con.execute("DELETE FROM body WHERE _status != 'record'")
-                stats = profile(con, "body", [f"c{c}" for c in p.region.cols], counts.get("record", 0))
-                return p, counts, stats
+                return local.con
+
+            def work(p: Part) -> list[tuple]:
+                con = connection()
+                con.execute(f"CREATE OR REPLACE TEMP TABLE _t_body AS FROM {self.body(p)}")
+                counts = dict(con.execute("SELECT _status, count(*) FROM _t_body GROUP BY 1").fetchall())
+                con.execute("DELETE FROM _t_body WHERE _status != 'record'")
+                stats = profile(con, "_t_body", [f"c{c}" for c in p.region.cols], counts.get("record", 0))
+                return [(p, counts, stats)]
+
+            def work_many(some: list[Part]) -> list[tuple]:
+                """Small tables cost more to ask about than to read, so they are typed in one query together."""
+                con = connection()
+                con.execute("CREATE OR REPLACE TEMP TABLE _t_pile(part INT, _status VARCHAR, vals VARCHAR[])")
+                for i, p in enumerate(some):
+                    vals = ", ".join(f"c{c}" for c in p.region.cols)
+                    con.execute(f"INSERT INTO _t_pile SELECT {i}, _status, [{vals}] FROM {self.body(p)}")
+                counts: dict[int, dict] = defaultdict(dict)
+                for i, status, n in con.execute("SELECT part, _status, count(*) FROM _t_pile GROUP BY 1, 2").fetchall():
+                    counts[i][status] = n
+                con.execute("DELETE FROM _t_pile WHERE _status != 'record'")
+                stats = profile_many(con, "_t_pile", {i: len(p.region.cols) for i, p in enumerate(some)})
+                return [(p, counts[i], stats[i]) for i, p in enumerate(some)]
 
             saved = []
             with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
-                for i, (p, counts, stats) in enumerate(pool.map(work, todo), 1):
+                small = [p for p in todo if p.region.last - p.region.first < 2 * SAMPLE]
+                piles = [small[i : i + 100] for i in range(0, len(small), 100)]
+                large = [p for p in todo if p.region.last - p.region.first >= 2 * SAMPLE]
+                results = (r for rs in chain(pool.map(work_many, piles), pool.map(work, large)) for r in rs)
+                for i, (p, counts, stats) in enumerate(results, 1):
                     p.counts = counts
                     p.kinds = [decide(s, semantics.phrase(n)) for s, n in zip(stats, p.region.names)]
                     saved.append((p.id, sig[p.id], json.dumps(counts), json.dumps(stats)))
@@ -1035,9 +1056,8 @@ class Builder:
                 f"CREATE TABLE {q(ds)}(_id VARCHAR, _parent_id VARCHAR, _file VARCHAR, _sheet VARCHAR, "
                 f"_row BIGINT, _page INT, _part VARCHAR, _fp UBIGINT, {cols})"
             )
+            alike: dict[tuple, list[Part]] = defaultdict(list)  # files that load with the same SQL are loaded together
             for p in parts:
-                parent = by_grid.get(p.grid["parent"]) if p.grid["parent"] else None
-                pid = f"md5('{parent.id}:' || _parent)" if parent else "NULL"
                 exprs, vals = [], []
                 for k, t in types.items():
                     if k in p.keys:
@@ -1051,44 +1071,110 @@ class Builder:
                     elif k in p.says:
                         exprs.append(f"'{readers.sql_str(p.says[k])}' AS {q(k)}")
                     elif k == "source_folder" and ds in self.folders:
-                        exprs.append(f"'{readers.sql_str(_folder(p))}' AS source_folder")
+                        exprs.append("_folder AS source_folder")
                     else:
                         exprs.append(f"NULL::{t} AS {q(k)}")
-                file, sheet = readers.sql_str(p.source["path"]), readers.sql_str(p.grid["sheet"] or "")
-                named = [f"{k_}:" for k_ in sorted(p.keys)]
-                fp = (
-                    "hash("
-                    + ", ".join(f"'{n}' || {vals[[k for k in types if k in p.keys].index(n[:-1])]}" for n in named)
-                    + ")"
-                )
-                self.con.execute(
-                    f"INSERT INTO {q(ds)} SELECT md5('{p.id}:' || _row), {pid}, '{file}', '{sheet}', _row, _page, "
-                    f"'{p.id}', {fp}, {', '.join(exprs)} FROM {self.body(p)} WHERE _status='record'"
-                )
-                self._cell_issues(ds, p, types)
-                if not set(p.counts) - {"record", "blank"}:
-                    continue
-                bad = ", ".join(f"c{c}" for c in p.region.cols)
-                self.con.execute(
-                    f"INSERT INTO _meta.rejected_rows SELECT '{file}', '{sheet}', '{p.id}', _row, _status, "
-                    f"to_json([{bad}]) FROM {self.body(p)} WHERE _status NOT IN ('record','blank')"
-                )
+                have = [k for k in types if k in p.keys]
+                fp = ", ".join(f"'{n}:' || {vals[have.index(n)]}" for n in sorted(p.keys))
+                many = self.per_grid[p.grid["id"]] > 1
+                alike[", ".join(exprs), fp, p.status_sql, tuple(p.region.cols), many, p.grid["ncols"]].append(p)
+            for (exprs, fp, *_), group in alike.items():
+                for some in (group[i : i + 200] for i in range(0, len(group), 200)):
+                    body = self._bodies(some, by_grid)
+                    self.con.execute(
+                        f"INSERT INTO {q(ds)} SELECT md5(_pid || ':' || _row), "
+                        f"CASE WHEN _up IS NOT NULL THEN md5(_up || ':' || _parent) END, _path, _sheet, _row, _page, "
+                        f"_pid, hash({fp}), {exprs} FROM {body} WHERE _status='record'"
+                    )
+                    self._cell_issues(ds, some[0], types, body)
+                    if any(set(p.counts) - {"record", "blank"} for p in some):
+                        bad = ", ".join(f"c{c}" for c in some[0].region.cols)
+                        self.con.execute(
+                            f"INSERT INTO _meta.rejected_rows SELECT _path, _sheet, _pid, _row, _status, "
+                            f"to_json([{bad}]) FROM {body} WHERE _status NOT IN ('record','blank')"
+                        )
         self._outside()
         self.con.execute("COMMIT")
 
-    def _cell_issues(self, ds: str, p: Part, types: dict[str, str]) -> None:
+    def _bodies(self, parts: list[Part], by_grid: dict[str, Part]) -> str:
+        """Rows of several tables with the same columns in the same places, labelled, each with where it came from."""
+        self.con.execute(
+            "CREATE OR REPLACE TEMP TABLE _t_loading(_f VARCHAR, _pid VARCHAR, _up VARCHAR, _path VARCHAR, _sheet VARCHAR, "
+            "_folder VARCHAR, _first BIGINT, _last BIGINT)"
+        )
+        up = lambda p: by_grid[p.grid["parent"]].id if p.grid["parent"] in by_grid else None
+        self.insert(
+            "_t_loading",
+            [
+                (
+                    p.path,
+                    p.id,
+                    up(p),
+                    p.source["path"],
+                    p.grid["sheet"] or "",
+                    _folder(p),
+                    p.region.first,
+                    p.region.last,
+                )
+                for p in parts
+            ],
+        )
+        p = parts[0]
+        cols = ", ".join(f"c{c}" for c in p.region.cols)
+        some = " OR ".join(f"c{c} IS NOT NULL" for c in p.region.cols)
+        side = f" AND ({some})" if self.per_grid[p.grid["id"]] > 1 else ""
+        files = ", ".join(f"'{readers.sql_str(f)}'" for f in dict.fromkeys(p.path for p in parts))
+        return (
+            f"(SELECT _row, _page, _parent, {cols}, {p.status_sql} AS _status, _pid, _up, _path, _sheet, _folder "
+            f"FROM read_parquet([{files}], filename='_from') JOIN _t_loading ON _f=_from "
+            f"WHERE _row BETWEEN _first AND _last{side})"
+        )
+
+    def _cell_issues(self, ds: str, p: Part, types: dict[str, str], body: str) -> None:
         for k, c, kd in zip(p.keys, p.region.cols, p.kinds):
             if types[k] == "VARCHAR" or (kd.clean and kd.kind != "text"):
                 continue
             self.con.execute(
-                f"INSERT INTO _meta.cell_issues SELECT '{ds}', md5('{p.id}:' || _row), '{k}', c{c}, '{types[k]}' "
-                f"FROM {self.body(p)} WHERE _status='record' AND NOT blank_typed(c{c}) "
+                f"INSERT INTO _meta.cell_issues SELECT '{ds}', md5(_pid || ':' || _row), '{k}', c{c}, '{types[k]}' "
+                f"FROM {body} WHERE _status='record' AND NOT blank_typed(c{c}) "
                 f"AND {cast_sql(f'c{c}', kd, types[k])} IS NULL"
             )
 
     def _outside(self) -> None:
         """Titles, notes and anything else in a grid that belongs to no table."""
+        paths = self._paths()
+        plain: dict[int, list[tuple]] = defaultdict(list)  # grids filled by one table, taken together by width
+        rest = []
         for u in self.unplaced:
+            g, parts = u["grid"], u["parts"]
+            if (
+                g["ncols"]
+                and len(parts) == 1
+                and len(parts[0].region.cols) == g["ncols"]
+                and not g["meta"].get("header")
+            ):
+                r = parts[0].region
+                plain[g["ncols"]].append(
+                    (g["file"], paths[g["sha"]], g["sheet"] or "", r.first, r.last, r.header_row or 0)
+                )
+            else:
+                rest.append(u)
+        for width, found in plain.items():
+            cells = ", ".join(f"c{i}" for i in range(width))
+            for some in (found[i : i + 200] for i in range(0, len(found), 200)):
+                self.con.execute(
+                    "CREATE OR REPLACE TEMP TABLE _t_loading(_f VARCHAR, _path VARCHAR, _sheet VARCHAR, _first BIGINT, "
+                    "_last BIGINT, _head BIGINT)"
+                )
+                self.insert("_t_loading", some)
+                files = ", ".join(f"'{readers.sql_str(f[0])}'" for f in some)
+                self.con.execute(
+                    "INSERT INTO _meta.rejected_rows SELECT _path, _sheet, NULL, _row, "
+                    f"CASE WHEN _row = _head THEN 'header' ELSE 'outside_table' END, to_json([{cells}]) "
+                    f"FROM read_parquet([{files}], filename='_from') JOIN _t_loading ON _f=_from "
+                    f"WHERE NOT (_row BETWEEN _first AND _last) AND coalesce({cells}) IS NOT NULL"
+                )
+        for u in rest:
             g, parts = u["grid"], u["parts"]
             meta_header = bool(g["meta"].get("header"))
             if meta_header:
@@ -1099,9 +1185,7 @@ class Builder:
             cells = [f"c{i}" for i in range(g["ncols"])]
             if not cells:
                 continue
-            src = self.ws.rows(
-                "SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced')", g["sha"]
-            )[0]["path"]
+            src = paths[g["sha"]]
             self.con.execute(
                 f"INSERT INTO _meta.rejected_rows SELECT '{readers.sql_str(src)}', "
                 f"'{readers.sql_str(g['sheet'] or '')}', NULL, _row, CASE WHEN {head} THEN 'header' "
@@ -1109,6 +1193,15 @@ class Builder:
                 f"WHERE NOT ({inside}) AND coalesce({', '.join(cells)}) IS NOT NULL"
             )
             self._stray_cells(g, parts, src)
+
+    def _paths(self) -> dict[str, str]:
+        """The file each stored content is known by: the first one added that is still in use."""
+        return {
+            r["sha"]: r["path"]
+            for r in self.ws.rows(
+                "SELECT sha, path FROM sources WHERE status NOT IN ('duplicate','replaced') ORDER BY id DESC"
+            )
+        }
 
     def _stray_cells(self, g: dict, parts: list[Part], path: str) -> None:
         """Cells beside a table, in columns no table claims. Kept and flagged rather than dropped."""
@@ -1152,32 +1245,32 @@ class Builder:
             if len(by) < 2:
                 continue
             self.con.execute(
-                f"CREATE OR REPLACE TEMP TABLE prints AS SELECT _part, _fp, count(*) n FROM {q(ds)} GROUP BY 1, 2"
+                f"CREATE OR REPLACE TEMP TABLE _t_prints AS SELECT _part, _fp, count(*) n FROM {q(ds)} GROUP BY 1, 2"
             )
             size, rows = {}, {}
             for part, distinct, n in self.con.execute(
-                "SELECT _part, count(*), sum(n) FROM prints GROUP BY 1"
+                "SELECT _part, count(*), sum(n) FROM _t_prints GROUP BY 1"
             ).fetchall():
                 size[part], rows[part] = distinct, int(n)
             near = [
                 (a, b, n)
                 for a, b, n in self.con.execute("""
-                    WITH rare AS (SELECT _fp FROM prints GROUP BY 1 HAVING count(*) BETWEEN 2 AND 20)
-                    SELECT a._part, b._part, count(*) FROM prints a JOIN prints b USING(_fp) JOIN rare USING(_fp)
+                    WITH rare AS (SELECT _fp FROM _t_prints GROUP BY 1 HAVING count(*) BETWEEN 2 AND 20)
+                    SELECT a._part, b._part, count(*) FROM _t_prints a JOIN _t_prints b USING(_fp) JOIN rare USING(_fp)
                     WHERE a._part < b._part GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2""").fetchall()
                 if a in by and b in by and min(size[a], size[b]) >= 5 and n / min(size[a], size[b]) >= OVERLAP_AT
             ]
             pairs = []
             if near:
-                self.con.execute("CREATE OR REPLACE TEMP TABLE near_pairs(a VARCHAR, b VARCHAR, n BIGINT)")
-                self.insert("near_pairs", near)
+                self.con.execute("CREATE OR REPLACE TEMP TABLE _t_near_pairs(a VARCHAR, b VARCHAR, n BIGINT)")
+                self.insert("_t_near_pairs", near)
                 pairs = self.con.execute("""
-                    SELECT p.a, p.b, sum(least(x.n, y.n))::BIGINT FROM near_pairs p JOIN prints x ON x._part = p.a
-                    JOIN prints y ON y._part = p.b AND y._fp = x._fp GROUP BY p.a, p.b, p.n ORDER BY p.n DESC, 1, 2
+                    SELECT p.a, p.b, sum(least(x.n, y.n))::BIGINT FROM _t_near_pairs p JOIN _t_prints x ON x._part = p.a
+                    JOIN _t_prints y ON y._part = p.b AND y._fp = x._fp GROUP BY p.a, p.b, p.n ORDER BY p.n DESC, 1, 2
                     """).fetchall()
-                self.con.execute("DROP TABLE near_pairs")
+                self.con.execute("DROP TABLE _t_near_pairs")
             pairs += self._twins(ds, by, {x for a, b, _ in pairs for x in (a, b)}, rows)
-            self.con.execute("DROP TABLE prints")
+            self.con.execute("DROP TABLE _t_prints")
             rank = {p.id: (p.source["id"], p.id) for p in parts}
             ask: dict[tuple[str, str], list[dict]] = defaultdict(list)
             for a, b, common in pairs:
@@ -1286,7 +1379,7 @@ class Builder:
             f"FROM {q(ds)} WHERE _part='{p.id}' AND {w} GROUP BY 1"
         )
         self.con.execute(
-            f"CREATE OR REPLACE TEMP TABLE unpaired AS SELECT x.h IS NOT NULL AS printed, "
+            f"CREATE OR REPLACE TEMP TABLE _t_unpaired AS SELECT x.h IS NOT NULL AS printed, "
             f"coalesce(x.n, 0) - coalesce(y.n, 0) AS n, {', '.join(f'coalesce(x.{q(k)}, y.{q(k)}) AS {q(k)}' for k in firm)}, "
             f"y.h IS NOT NULL AS data FROM ({side(printed)}) x FULL JOIN ({side(data)}) y USING (h) "
             f"WHERE x.n IS DISTINCT FROM y.n"
@@ -1294,16 +1387,16 @@ class Builder:
         # A few cells of the PDF may not have been readable. Everything else on those lines still has to agree.
         nulls = ", ".join(f"count(*) FILTER (printed AND {q(k)} IS NULL)" for k in firm)
         left, both, *empty = self.con.execute(
-            f"SELECT coalesce(sum(n) FILTER (n > 0), 0), count(*) FILTER (printed AND data), {nulls} FROM unpaired"
+            f"SELECT coalesce(sum(n) FILTER (n > 0), 0), count(*) FILTER (printed AND data), {nulls} FROM _t_unpaired"
         ).fetchone()
         if not left and not both:
-            return not self.con.execute("SELECT 1 FROM unpaired LIMIT 1").fetchone()
+            return not self.con.execute("SELECT 1 FROM _t_unpaired LIMIT 1").fetchone()
         sure = [k for k, e in zip(firm, empty) if not e]
         if both or left > 0.01 * n or len(sure) < 2 or len(sure) == len(firm):
             return False
         cells = ", ".join(f"upper(regexp_replace({q(k)}::VARCHAR, '\\s', '', 'g'))" for k in sure)
         return not self.con.execute(
-            f"SELECT hash({cells}) FROM unpaired GROUP BY 1 HAVING sum(n) <> 0 LIMIT 1"
+            f"SELECT hash({cells}) FROM _t_unpaired GROUP BY 1 HAVING sum(n) <> 0 LIMIT 1"
         ).fetchone()
 
     def _twins(self, ds: str, by: dict[str, Part], seen: set[str], rows: dict[str, int]) -> list[tuple[str, str, int]]:
@@ -1427,35 +1520,42 @@ class Builder:
                     rec,
                     loaded.get(p.id, 0),
                     held.get(p.id, 0),
-                    json.dumps(p.counts),
+                    json.dumps(p.counts, sort_keys=True),
                     " | ".join(p.region.context),
                     p.grid["id"],
                 )
             )
         # Independent check against the raw grids: every non-empty source row is a record, kept elsewhere
         # with a reason, or the build fails.
-        for u in self.unplaced:
-            g = u["grid"]
-            cells = [f"c{i}" for i in range(g["ncols"])]
-            if not cells:
-                continue
-            f = readers.sql_str(g["file"])
-            ids = ",".join(f"'{p.id}'" for p in u["parts"]) or "''"
-            tables = sorted({p.dataset for p in u["parts"]})
-            seen = " UNION ".join(
-                [f"SELECT _row FROM {q(t)} WHERE _part IN ({ids})" for t in tables]
-                + [
-                    f"SELECT source_row FROM _meta.held_rows WHERE part IN ({ids})",
-                    f"SELECT source_row FROM _meta.rejected_rows WHERE file='"
-                    f"{readers.sql_str(self._path(g))}' AND sheet='{readers.sql_str(g['sheet'] or '')}'",
-                ]
-            )
-            lost = con.execute(
-                f"SELECT count(*) FROM '{f}' WHERE coalesce({', '.join(cells)}) IS NOT NULL AND _row NOT IN ({seen})"
-            ).fetchone()[0]
-            if lost:
-                raise AccountingError(f"{g['where']}: {lost} source rows unaccounted for")
+        grids = [u["grid"] for u in self.unplaced if u["grid"]["ncols"]]
+        paths = self._paths()
+        at = {g["id"]: i for i, g in enumerate(grids)}
+        con.execute("CREATE TEMP TABLE _t_grid_of(part VARCHAR, g INT)")
+        self.insert("_t_grid_of", [(p.id, at[u["grid"]["id"]]) for u in self.unplaced for p in u["parts"]])
+        con.execute("CREATE TEMP TABLE _t_grid_at(f VARCHAR, path VARCHAR, sheet VARCHAR, g INT)")
+        self.insert("_t_grid_at", [(g["file"], paths[g["sha"]], g["sheet"] or "", i) for i, g in enumerate(grids)])
+        seen = [f"SELECT g, _row FROM {q(t)} JOIN _t_grid_of ON part=_part" for t in self.datasets]
+        seen.append("SELECT g, source_row FROM _meta.held_rows JOIN _t_grid_of USING (part)")
+        seen.append(
+            "SELECT g, source_row FROM _meta.rejected_rows r JOIN _t_grid_at a ON a.path=r.file AND a.sheet=r.sheet"
+        )
+        con.execute(f"CREATE TEMP TABLE _t_seen(g, _row) AS {' UNION ALL '.join(seen)}")
+        widths: dict[int, list[dict]] = defaultdict(list)
+        for g in grids:
+            widths[g["ncols"]].append(g)
             totals["source_rows"] += g["nrows"]
+        for width, gs in widths.items():
+            cells = ", ".join(f"c{i}" for i in range(width))
+            for some in (gs[i : i + 500] for i in range(0, len(gs), 500)):
+                files = ", ".join(f"'{readers.sql_str(g['file'])}'" for g in some)
+                lost = con.execute(
+                    f"SELECT g, count(*) FROM (SELECT g, _row FROM read_parquet([{files}], filename='_from') "
+                    f"JOIN _t_grid_at ON f=_from WHERE coalesce({cells}) IS NOT NULL) ANTI JOIN _t_seen USING (g, _row) "
+                    "GROUP BY 1 ORDER BY 1 LIMIT 1"
+                ).fetchone()
+                if lost:
+                    raise AccountingError(f"{grids[lost[0]]['where']}: {lost[1]} source rows unaccounted for")
+        con.execute("DROP TABLE _t_seen")
 
         con.execute(
             "CREATE TABLE _meta.parts(part VARCHAR, file VARCHAR, sheet VARCHAR, kind VARCHAR, dataset "
@@ -1534,7 +1634,7 @@ class Builder:
         tables = [
             t
             for (t,) in con.execute(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema='main' ORDER BY 1"
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_catalog != 'temp' ORDER BY 1"
             ).fetchall()
         ]
         sizes = {}
@@ -1554,11 +1654,6 @@ class Builder:
             "content_hash": content.hexdigest()[:16],
             "cell_issues": con.execute("SELECT count(*) FROM _meta.cell_issues").fetchone()[0],
         }
-
-    def _path(self, g: dict) -> str:
-        return self.ws.rows(
-            "SELECT path FROM sources WHERE sha=? AND status NOT IN ('duplicate','replaced')", g["sha"]
-        )[0]["path"]
 
     def insert(self, table: str, rows: list[tuple]) -> None:
         if not rows:

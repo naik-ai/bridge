@@ -127,6 +127,26 @@ def profile(con, table: str, cols: list[str], rows: int) -> list[dict]:
     return out
 
 
+def profile_many(con, piled: str, widths: dict[int, int]) -> dict[int, list[dict]]:
+    """The same counts for many small tables in one query. `piled` holds (part, vals), a list of values per record."""
+    want = METRICS | NUMBER_METRICS | DATE_METRICS
+    at = dict(v="v", k="k", p="p", c="c", d="d", m="m")
+    sel = ", ".join(f"coalesce(sum(n) FILTER ({e.format(**at)}), 0)::BIGINT" for e in want.values())
+    rows = con.execute(
+        f"SELECT part, i, {sel}, coalesce(max(length(regexp_extract(p, '\\.(\\d+)$', 1))), 0) FROM ("
+        "SELECT *, NOT blank_typed(v) AND NOT clipped(v) AS k, num_dot(v) AS p, num_comma(v) AS c, d_dmy(v) AS d, "
+        "d_mdy(v) AS m FROM (SELECT part, i, v, count(*) AS n FROM (SELECT part, unnest(vals) AS v, "
+        f"generate_subscripts(vals, 1) - 1 AS i FROM {piled}) GROUP BY ALL)) GROUP BY part, i"
+    ).fetchall()
+    names = [*want, "scale"]
+    zero = dict.fromkeys(names, 0)
+    out = {part: [dict(zero) for _ in range(w)] for part, w in widths.items()}
+    for part, i, *counts in rows:
+        one = f"(SELECT vals[{i + 1}] AS v FROM {piled} WHERE part={part})"
+        out[part][i] = _serials(con, one, "v", dict(zip(names, counts)))
+    return out
+
+
 def _serials(con, table: str, c: str, s: dict) -> dict:
     """Day numbers among real dates are dates too, when nearly all fall in the same period as the written ones."""
     if s["serial"] and max(s["dmy"], s["mdy"]) >= 0.5 * s["n"]:

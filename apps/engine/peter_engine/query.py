@@ -49,7 +49,7 @@ def tables(con: duckdb.DuckDBPyConnection) -> list[dict]:
     out = []
     made = {n for (n,) in con.execute("SELECT DISTINCT name FROM _meta.outputs").fetchall()}
     for (t,) in con.execute(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema='main' ORDER BY 1"
+        "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_catalog != 'temp' ORDER BY 1"
     ).fetchall():
         cols = con.execute(
             "SELECT column_name, data_type FROM information_schema.columns WHERE "

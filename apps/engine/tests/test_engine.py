@@ -1246,3 +1246,28 @@ def test_a_folder_of_tables_stays_a_database(tmp_path):
         ("orders", "product_id", "products", "id"),
         ("products", "supplier_id", "suppliers", "id"),
     }
+
+
+def test_a_build_that_would_lose_a_row_fails(tmp_path, monkeypatch):
+    (tmp_path / "a.csv").write_text(
+        "Report for May,,\nname,town,amount\n" + "".join(f"n{i},t{i},{i}\n" for i in range(9))
+    )
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(tmp_path / "a.csv")
+    build.update(ws)
+    monkeypatch.setattr(build.Builder, "_outside", lambda self: None)  # the title and heading rows are now dropped
+    with pytest.raises(build.AccountingError, match="2 source rows unaccounted for"):
+        build.update(ws)
+    assert len(ws.rows("SELECT id FROM builds")) == 1  # the good build is still the one in use
+
+
+def test_a_table_may_have_the_name_of_an_internal_one(tmp_path):
+    """Shipping data really has a table called loading, and nothing the engine uses inside may get in its way."""
+    src = tmp_path / "in"
+    src.mkdir()
+    names = ("loading", "seen", "near", "pile", "prints", "scope", "body")
+    for i, n in enumerate(names):
+        (src / f"{n}.csv").write_text(f"{n}_code,{n}_label\n" + "".join(f"{n}{j},thing {j}\n" for j in range(5 + i)))
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(src)
+    assert build.update(ws)["tables"] == {n: 5 + i for i, n in enumerate(names)}

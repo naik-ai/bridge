@@ -72,22 +72,22 @@ def scoped(b: Builder) -> dict[tuple[str, str], tuple[str, str]]:
                 for i, step in enumerate(line[1 : line.index(up[home]) + 1]):
                     joins += f" JOIN {q(step)} a{i} ON a{i}._id = {last}._parent_id"
                     last = f"a{i}"
-                b.con.execute(f"""CREATE OR REPLACE TEMP TABLE scope AS SELECT t._id AS row_id, min(p._id) AS party
+                b.con.execute(f"""CREATE OR REPLACE TEMP TABLE _t_scope AS SELECT t._id AS row_id, min(p._id) AS party
                     FROM {q(ds)} t{joins} JOIN {q(home)} p ON p._parent_id = {last}._id
                     AND p.id::VARCHAR = t.{q(ident)}::VARCHAR GROUP BY 1""")
                 n, hit = b.con.execute(
-                    f"SELECT (SELECT count(*) FROM {q(ds)} WHERE {q(name)} IS NOT NULL), (SELECT count(*) FROM scope)"
+                    f"SELECT (SELECT count(*) FROM {q(ds)} WHERE {q(name)} IS NOT NULL), (SELECT count(*) FROM _t_scope)"
                 ).fetchone()
                 if n and hit >= n:
                     link = "party_id" if name == "name" else f"{name.removesuffix('_name')}_party_id"
                     while link in b.columns[ds]:
                         link += "_"
                     b.con.execute(f"ALTER TABLE {q(ds)} ADD COLUMN {q(link)} VARCHAR")
-                    b.con.execute(f"UPDATE {q(ds)} t SET {q(link)} = s.party FROM scope s WHERE s.row_id = t._id")
+                    b.con.execute(f"UPDATE {q(ds)} t SET {q(link)} = s.party FROM _t_scope s WHERE s.row_id = t._id")
                     b.columns[ds][link] = "VARCHAR"
                     b.links.append((ds, link, home, "_id", "Same id inside the same record"))
                     found[(ds, name)] = (home, link)
-                b.con.execute("DROP TABLE scope")
+                b.con.execute("DROP TABLE _t_scope")
     return found
 
 

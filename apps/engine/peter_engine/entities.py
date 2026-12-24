@@ -84,11 +84,11 @@ def resolve(b: Builder) -> None:
         for ds, c, num in uses
     )
     con.execute(
-        f"CREATE TEMP TABLE org_uses AS SELECT name, {norm('name')} AS norm, number, folder, count(*) AS n "
+        f"CREATE TEMP TABLE _t_org_uses AS SELECT name, {norm('name')} AS norm, number, folder, count(*) AS n "
         f"FROM ({selects}) GROUP BY ALL"
     )
-    raw = con.execute("SELECT name, norm, number, folder, n FROM org_uses ORDER BY ALL").fetchall()
-    con.execute("DROP TABLE org_uses")
+    raw = con.execute("SELECT name, norm, number, folder, n FROM _t_org_uses ORDER BY ALL").fetchall()
+    con.execute("DROP TABLE _t_org_uses")
     clean = {}
     for name, nrm, *_ in raw:
         if name not in clean:
@@ -305,33 +305,33 @@ def _look_up(b: Builder, norms: list[str], numbers: list[str]) -> Register:
         return r
     con = b.con
     con.execute(f"ATTACH '{readers.sql_str(str(path))}' AS reg (READ_ONLY)")
-    con.execute("CREATE TEMP TABLE wanted(norm VARCHAR, core VARCHAR, bare BOOLEAN, number VARCHAR)")
-    b.insert("wanted", [(n, org_core(n), org_core(n) == n, None) for n in norms])
-    b.insert("wanted", [(None, None, None, n.zfill(8)) for n in numbers])
+    con.execute("CREATE TEMP TABLE _t_wanted(norm VARCHAR, core VARCHAR, bare BOOLEAN, number VARCHAR)")
+    b.insert("_t_wanted", [(n, org_core(n), org_core(n) == n, None) for n in norms])
+    b.insert("_t_wanted", [(None, None, None, n.zfill(8)) for n in numbers])
     r.numbers = {
         n
         for (n,) in con.execute(
-            "SELECT number FROM reg.companies WHERE number IN (SELECT number FROM wanted)"
+            "SELECT number FROM reg.companies WHERE number IN (SELECT number FROM _t_wanted)"
         ).fetchall()
     }
     suffix = "( (" + "|".join(sorted(ORG_SUFFIX)) + "))+$"
-    con.execute(f"""CREATE TEMP TABLE near AS SELECT norm, number, former, regexp_replace(norm, '{suffix}', '') AS core
-        FROM reg.names WHERE norm IN (SELECT norm FROM wanted)
-           OR regexp_replace(norm, '{suffix}', '') IN (SELECT core FROM wanted WHERE bare)""")
+    con.execute(f"""CREATE TEMP TABLE _t_near AS SELECT norm, number, former, regexp_replace(norm, '{suffix}', '') AS core
+        FROM reg.names WHERE norm IN (SELECT norm FROM _t_wanted)
+           OR regexp_replace(norm, '{suffix}', '') IN (SELECT core FROM _t_wanted WHERE bare)""")
     r.exact = dict(
-        con.execute("""SELECT norm, min(number) FROM near WHERE NOT former AND norm IN (SELECT norm FROM wanted)
+        con.execute("""SELECT norm, min(number) FROM _t_near WHERE NOT former AND norm IN (SELECT norm FROM _t_wanted)
                        GROUP BY 1 HAVING count(DISTINCT number) = 1""").fetchall()
     )
     for nrm, num, why in con.execute("""
-        WITH f AS (SELECT norm, min(number) AS number FROM near WHERE former GROUP BY 1 HAVING count(DISTINCT number)=1),
-             c AS (SELECT core, min(number) AS number FROM near GROUP BY 1 HAVING count(DISTINCT number) = 1)
+        WITH f AS (SELECT norm, min(number) AS number FROM _t_near WHERE former GROUP BY 1 HAVING count(DISTINCT number)=1),
+             c AS (SELECT core, min(number) AS number FROM _t_near GROUP BY 1 HAVING count(DISTINCT number) = 1)
         SELECT w.norm, coalesce(f.number, c.number), CASE WHEN f.number IS NOT NULL THEN 'previous name of this company'
                ELSE 'only registered company with this name, before Ltd or similar' END
-        FROM wanted w LEFT JOIN f USING(norm) LEFT JOIN c ON c.core = w.core AND w.bare
+        FROM _t_wanted w LEFT JOIN f USING(norm) LEFT JOIN c ON c.core = w.core AND w.bare
         WHERE coalesce(f.number, c.number) IS NOT NULL""").fetchall():
         if nrm not in r.exact:
             r.likely[nrm] = (num, why)
-    con.execute("DROP TABLE near; DROP TABLE wanted; DETACH reg")
+    con.execute("DROP TABLE _t_near; DROP TABLE _t_wanted; DETACH reg")
     return r
 
 
@@ -488,16 +488,16 @@ def _registry(b: Builder, reg: str, norm) -> None:
     from .build import q
 
     con = b.con
-    con.execute(f"""CREATE TEMP TABLE reg AS SELECT {norm("company_name")} AS norm,
+    con.execute(f"""CREATE TEMP TABLE _t_reg AS SELECT {norm("company_name")} AS norm,
         upper(trim(company_number::VARCHAR)) AS number FROM {q(reg)}""")
     con.execute(f"""UPDATE organisations o SET registry_match='registration number', registry_dataset='{reg}'
-        FROM reg WHERE o.company_number = reg.number AND o.registry_match IS NULL""")
-    con.execute(f"""CREATE TEMP TABLE hits AS SELECT n.org_id, count(DISTINCT reg.number) AS k,
+        FROM _t_reg reg WHERE o.company_number = reg.number AND o.registry_match IS NULL""")
+    con.execute(f"""CREATE TEMP TABLE _t_hits AS SELECT n.org_id, count(DISTINCT reg.number) AS k,
         min(reg.number) AS number FROM (SELECT DISTINCT org_id, {norm("name")} AS norm FROM organisation_names) n
-        JOIN reg USING(norm) GROUP BY 1""")
+        JOIN _t_reg reg USING(norm) GROUP BY 1""")
     con.execute(f"""UPDATE organisations o SET company_number=hits.number, registry_match='unique exact name',
-        registry_dataset='{reg}' FROM hits WHERE hits.org_id=o.org_id AND k=1 AND o.company_number IS NULL""")
-    for org, name, k in con.execute("""SELECT o.org_id, o.name, k FROM hits JOIN organisations o USING(org_id)
+        registry_dataset='{reg}' FROM _t_hits hits WHERE hits.org_id=o.org_id AND k=1 AND o.company_number IS NULL""")
+    for org, name, k in con.execute("""SELECT o.org_id, o.name, k FROM _t_hits JOIN organisations o USING(org_id)
             WHERE k > 1 AND o.company_number IS NULL ORDER BY 2""").fetchall():
         b.review(
             "registry_ambiguous",
@@ -507,7 +507,7 @@ def _registry(b: Builder, reg: str, norm) -> None:
             "Check an address or number.",
             1,
         )
-    con.execute("DROP TABLE reg; DROP TABLE hits")
+    con.execute("DROP TABLE _t_reg; DROP TABLE _t_hits")
 
 
 def relationships(b: Builder) -> None:
