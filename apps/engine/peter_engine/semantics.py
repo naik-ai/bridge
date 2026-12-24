@@ -371,6 +371,13 @@ def one_letter_apart(a: str, b: str) -> bool:
     return a[i + 1 :] == b[i + 1 :] or a[i:] == b[i + 1 :] or a[i + 1 :] == b[i:]
 
 
+def slip(a: str, b: str) -> bool:
+    """service_divison_label for service_division_label: all words the same but one long one, a letter out."""
+    x, y = a.split("_"), b.split("_")
+    differ = [(p, q) for p, q in zip(x, y) if p != q]
+    return len(x) == len(y) > 1 and len(differ) == 1 and one_letter_apart(*differ[0])
+
+
 def _family(kind: str) -> str | None:
     if kind in ("integer", "decimal", "double"):
         return "number"

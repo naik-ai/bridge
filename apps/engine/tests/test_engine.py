@@ -1168,3 +1168,81 @@ def test_failed_formulas_and_old_workbooks(tmp_path):
     assert (n, empty, float(total)) == (30, 1, sum(i * 1.5 for i in range(30) if i != 7))
     assert con.execute("SELECT count(*) FROM _meta.cell_issues WHERE raw='#REF!'").fetchone()[0] == 1
     assert [r for r in query.reviews(ws) if r["kind"] == "formula_errors"]
+
+
+def test_many_files_at_once_survive_one_that_kills_its_reader(tmp_path, monkeypatch):
+    """The helpers are real processes. One file ends its process and one never finishes; all the others are read."""
+    from peter_engine import intake, readers
+
+    helper = tmp_path / "helper" / "bad_reader.py"
+    helper.parent.mkdir()
+    helper.write_text(
+        "import os, time\nfrom peter_engine import readers\nplain = readers.READERS['txt']\n"
+        "def read(path, ext):\n    t = open(path).read()\n    'KILL' in t and os._exit(9)\n"
+        "    'HANG' in t and time.sleep(600)\n    return plain(path, ext)\n"
+        "def start():\n    readers.READERS['txt'] = read\n    readers.CORES = 1\n"
+    )
+    monkeypatch.syspath_prepend(str(helper.parent))
+    import bad_reader
+
+    monkeypatch.setattr(intake, "_helper", bad_reader.start)
+    monkeypatch.setattr(intake, "STALLED", 6)
+    monkeypatch.setattr(readers, "CORES", 3)
+    src = tmp_path / "in"
+    src.mkdir()
+    for i in range(30):
+        (src / f"f{i:02}.txt").write_text(f"name,amount\nfile {i},{i}\nother {i},{i * 2}\n")
+    (src / "f11.txt").write_text("KILL,1\n")
+    (src / "f17.txt").write_text("HANG,1\n")
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(src)
+    build.update(ws)
+    state = {r["path"][-7:]: (r["status"], r["reason"]) for r in ws.rows("SELECT path, status, reason FROM sources")}
+    assert state.pop("f11.txt") == ("failed", intake.CRASHED) and state.pop("f17.txt") == ("failed", intake.HUNG)
+    assert len(state) == 28 and {s for s, _ in state.values()} == {"parsed"}
+
+
+def test_links_by_what_names_mean():
+    from peter_engine import naming
+
+    points = lambda c, tag, table, key, kt="": naming.agree(c, tag, table, key, kt)
+    assert points("l_orderkey", "l", "orders", "o_orderkey", "o") == 3
+    assert points("customer_id", "", "customers", "id") == 3
+    assert points("ss_sold_date_sk", "ss", "date_dim", "d_date_sk", "d") == 2
+    assert points("billing_customer_id", "", "customers", "id") == 2
+    assert points("wr_refunded_cdemo_sk", "wr", "customer_demographics", "cd_demo_sk", "cd") == 1
+    assert not points("wr_refunded_hdemo_sk", "wr", "customer_demographics", "cd_demo_sk", "cd")
+    assert not points("id", "", "products", "id")
+    assert not points("wp_web_page_id", "wp", "catalog_page", "cp_catalog_page_id", "cp")
+    assert not points("amount", "", "accounts", "id")
+
+
+def test_a_folder_of_tables_stays_a_database(tmp_path):
+    """Customers and suppliers have the same columns and the same numbers, and are still two tables."""
+    src = tmp_path / "in"
+    src.mkdir()
+    person = lambda kind, n: (
+        "id,name,city,phone\n" + "".join(f"{i},{kind} {i},Town {i % 7},0{i}\n" for i in range(1, n))
+    )
+    (src / "customers.csv").write_text(
+        person("Buyer", 41).replace("phone", "phone,rating", 1).replace("\n", ",5\n").replace("rating,5", "rating")
+    )
+    (src / "suppliers.csv").write_text(person("Maker", 21))
+    (src / "products.csv").write_text(
+        "id,supplierId,title\n" + "".join(f"{i},{i % 20 + 1},Thing {i}\n" for i in range(1, 61))
+    )
+    (src / "orders.csv").write_text(
+        "id,customerId,productId,qty\n" + "".join(f"{i + 100},{i % 40 + 1},{i % 60 + 1},{i % 9}\n" for i in range(300))
+    )
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(src)
+    build.update(ws)
+    con = query.connect(ws)
+    found = con.execute(
+        "SELECT from_table, from_column, to_table, to_column FROM _meta.relationships WHERE kind='inferred'"
+    )
+    assert set(found.fetchall()) == {
+        ("orders", "customer_id", "customers", "id"),
+        ("orders", "product_id", "products", "id"),
+        ("products", "supplier_id", "suppliers", "id"),
+    }

@@ -19,7 +19,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import changes, contracts, entities, quality, readers, regions, register, semantics, typing_
+from . import changes, contracts, entities, intake, quality, readers, regions, register, semantics, typing_
 from .store import Workspace, now
 from .typing_ import MACROS, Kind, cast_sql, combine, decide, profile
 
@@ -118,33 +118,30 @@ def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: Non
                 c.execute("DELETE FROM grids WHERE sha=?", (p["sha"],))
             c.execute("INSERT OR REPLACE INTO reads VALUES(?,?)", (p["id"], sig))
     todo = ws.rows("SELECT * FROM sources WHERE status='pending' ORDER BY id")
-    for i, s in enumerate(todo, 1):
-        progress(f"Reading {i}/{len(todo)}: {s['path']}")
-        status, reason, found = "parsed", None, []
-        try:
-            use = chosen.get(s["id"], [])
-            stem = s["sha"][:16] + (h(json.dumps(use, sort_keys=True))[:6] if use else "")
-            grids = list(readers.read(ws.blob(s["sha"]), s["ext"], label.get(s["id"], s["path"]), use))
-            for idx, g in enumerate(grids):
-                gid = f"{stem}_{idx}"
-                n, w = readers.write_grid(g, ws.root / "grids" / f"{gid}.parquet", ws.blob(s["sha"]))
-                companies = register.index(ws, ws.root / "grids" / f"{gid}.parquet", n)
-                if companies:
-                    status, reason = "register", f"Company register: {companies:,} companies, used to look up names"
-                    continue
-                meta = {**g.meta, "header": g.header}
-                parent = None if g.parent is None else f"{stem}_{g.parent}"
-                found.append((gid, s["sha"], idx, g.sheet, g.kind, parent, n, w, json.dumps(meta)))
-            if status == "parsed" and not any(f[6] for f in found):
-                status, reason = "empty", "No cells with content"
-        except readers.Unreadable as e:
-            status, reason, found = e.status, str(e), []
-        except Exception as e:  # reported against the file, never swallowed
-            status, reason, found = "failed", f"{type(e).__name__}: {e}", []
+    by, jobs = {s["id"]: s for s in todo}, []
+    folder = ws.root / "grids"
+    for s in todo:
+        use = chosen.get(s["id"], [])
+        stem = s["sha"][:16] + (h(json.dumps(use, sort_keys=True))[:6] if use else "")
+        name = label.get(s["id"], s["path"])
+        jobs.append((s["id"], str(ws.blob(s["sha"])), s["ext"], name, use, str(folder), stem))
+    if jobs:
+        progress(f"Reading {len(jobs):,} files" if len(jobs) > 1 else f"Reading {todo[0]['path']}")
+    for i, (sid, (status, reason, grids)) in enumerate(intake.read_all(jobs), 1):
+        s, found = by[sid], []
+        for gid, idx, sheet, kind, parent, n, w, meta in grids:
+            companies = register.index(ws, folder / f"{gid}.parquet", n)
+            if companies:
+                status, reason = "register", f"Company register: {companies:,} companies, used to look up names"
+                continue
+            found.append((gid, s["sha"], idx, sheet, kind, parent, n, w, meta))
+        if status == "parsed" and not any(f[6] for f in found):
+            status, reason = "empty", "No cells with content"
         with ws.db() as c:
             c.executemany("INSERT OR REPLACE INTO grids VALUES(?,?,?,?,?,?,?,?,?)", found)
-            c.execute("UPDATE sources SET status=?, reason=? WHERE id=?", (status, reason, s["id"]))
+            c.execute("UPDATE sources SET status=?, reason=? WHERE id=?", (status, reason, sid))
         done[status] += 1
+        progress(f"Read {i:,} of {len(jobs):,}: {s['path']}")
     return dict(done)
 
 
@@ -545,6 +542,7 @@ class Builder:
             places = [Path(p.source["path"].split("!")[-1]).stem + " " + (p.grid["sheet"] or "") for p in fams[f]]
             means[f] = semantics.record_kind(fams[f][0].kind_map, places)
         files = {f: {p.source["id"] for p in fams[f]} for f in order}
+        about = self._named_tables(fams)
         by_kind: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for f in order:
             a = fams[f][0]
@@ -563,6 +561,8 @@ class Builder:
                     continue  # nested JSON lists are different things even if fields look alike
                 if any("no_header" in x.region.issues for x in (a, b)):
                     continue
+                if about[f] and any(about[x] and not about[f] & about[x] for x in groups[g]):
+                    continue  # customers and suppliers, however alike their columns are
                 s, shared = max(
                     (semantics.similarity(a.kind_map, fams[x][0].kind_map) for x in groups[g]), key=lambda t: t[0]
                 )
@@ -650,6 +650,32 @@ class Builder:
             if means[lead] and len({_folder(p) for p in parts}) > 1 and "source_folder" not in parts[0].keys:
                 self.folders.add(name)
         self._equivalents()
+
+    def _named_tables(self, fams: dict[str, list[Part]]) -> dict[str, set]:
+        """In a folder or workbook where every file or sheet has a name of its own and most have columns of their own,
+        each is one table of a database. Returns {layout: names}, empty for layouts found anywhere else."""
+        places: dict[str, dict[str, set]] = defaultdict(lambda: defaultdict(set))
+        sheets = Counter(p.source["id"] for p in self.parts if p.grid["kind"] not in NESTED)
+        at: dict[str, tuple[str, str]] = {}
+        for f, members in fams.items():
+            for p in members:
+                inside = sheets[p.source["id"]] > 1
+                name = (p.grid["sheet"] or "") if inside else Path(p.source["path"].split("!")[-1]).stem
+                if re.search(r"\d", name):
+                    name = ""  # numbered or dated, so one of a series
+                words = semantics.dataset_name([name], "")
+                at[p.id] = (p.source["path"] if inside else _folder_path(p), words and semantics.squeeze(name))
+                places[at[p.id][0]][at[p.id][1]].add(f)
+        tables = set()
+        for place, names in places.items():
+            alone = [n for n, fs in names.items() if n]
+            layouts = {f for fs in names.values() for f in fs}
+            if len(alone) >= 4 and not names.get("") and len(layouts) >= 0.6 * len(names):
+                tables.add(place)
+        return {
+            f: {at[p.id] for p in members} if all(at[p.id][0] in tables for p in members) else set()
+            for f, members in fams.items()
+        }
 
     def _gather_notes(self) -> None:
         """Many notes of one kind read as one note that lists every case."""
@@ -867,9 +893,9 @@ class Builder:
                                     continue
                                 seen.add((x, y))
                                 i, j = a.keys.index(x), b.keys.index(y)
-                                if self._alike(
-                                    a, i, b, j
-                                ):  # a typing slip: the name nearly agrees and so do the values
+                                # a typing slip: a long word is one letter out, or the values agree as well
+                                texts = {a.kinds[i].kind, b.kinds[j].kind} <= {"text", "empty"}
+                                if (texts and semantics.slip(x, y)) or self._alike(a, i, b, j):
                                     use = max((x, y), key=lambda k: sum(k in p.keys for p in parts))
                                     for m in parts:
                                         for k in {x, y} - {use}:

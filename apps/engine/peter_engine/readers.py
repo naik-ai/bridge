@@ -27,6 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 csv.field_size_limit(2**30)
+CORES = os.cpu_count() or 1
 DELIMITERS = [",", "\t", ";", "|"]
 LARGE_CSV = 50 * 1024**2
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
@@ -494,7 +495,7 @@ def read_pdf(path: Path, ext: str) -> list[Grid]:
     try:
         with pdfplumber.open(path) as pdf:
             npages = len(pdf.pages)
-        if npages > 24 and (cores := min(os.cpu_count() or 1, 4)) > 1:
+        if npages > 24 and (cores := min(CORES, 4)) > 1:
             size = max(npages // (cores * 4), 6)
             starts = range(0, npages, size)
             try:
@@ -709,6 +710,24 @@ READERS = {
     "parquet": read_parquet,
     **dict.fromkeys(["sqlite", "sqlite3", "db", "db3"], read_sqlite),
     "duckdb": read_duckdb,
+}
+PLAIN = {
+    "csv",
+    "tsv",
+    "txt",
+    "xlsx",
+    "xlsm",
+    "xls",
+    "json",
+    "jsonl",
+    "ndjson",
+    "parquet",
+    "html",
+    "htm",
+    "md",
+    "xml",
+    "docx",
+    "sql",
 }
 MARKUP = {
     **dict.fromkeys(["html", "htm"], "read_html"),

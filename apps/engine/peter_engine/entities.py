@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from rapidfuzz import fuzz, process
 
-from . import contracts, readers, register
+from . import contracts, naming, readers, register
 from .semantics import CONCEPTS, ORG_NORM, ORG_SUFFIX, org_core
 
 if TYPE_CHECKING:
@@ -539,29 +539,35 @@ def relationships(b: Builder) -> None:
         for i, c in enumerate(usable):
             stats[(ds, c)] = (row[0], *row[1 + i * 3 : 4 + i * 3])
     b.stats = stats
-    keys = [(ds, c) for (ds, c), (n, nn, d, w) in stats.items() if n and n == nn == d and n >= 3 and (w or 0) <= 60]
+    keys = [(ds, c) for (ds, c), (n, nn, d, w) in stats.items() if n and n == nn == d and (w or 0) <= 60]
     b.keys = {}
+    tag = {ds: naming.prefix([*cols]) for ds, cols in b.columns.items()}
     for ds, c in keys:
         b.keys.setdefault(ds, c)
     for (ds, c), (n, _nn, d, _w) in stats.items():
-        if d < 2:
+        if not d:
             continue
         options = []
+        own = naming.own(c, tag[ds], ds)
         for kd, kc in keys:
             if kd == ds or b.columns[ds][c] != b.columns[kd][kc]:
                 continue
             is_int = b.columns[ds][c] == "BIGINT"
-            named = c == kc or c in (f"{kd.rstrip('s')}_id", f"{kd.rstrip('s')}_{kc}", f"{kd}_{kc}")
+            named = naming.agree(c, tag[ds], kd, kc, tag[kd])
             if is_int and not named:
                 continue  # small integers overlap by accident
-            if not named and d < 3:
+            if own and c != kc and (not named or (ds, c) in keys):
                 continue
+            if min(d, stats[(kd, kc)][0]) < 3 and (named < 2 or not naming.split(kc, tag[kd])[1]):
+                continue  # in very short lists anything can agree, so both names have to say it is an identifier
+            if not named and (stats[(kd, kc)][3] or 0) > 20:
+                continue  # streets and descriptions repeat without pointing at anything
             hit = con.execute(
                 f"SELECT count(*) FROM (SELECT DISTINCT {q(c)} AS v FROM {q(ds)} WHERE {q(c)} IS NOT "
                 f"NULL) WHERE v IN (SELECT {q(kc)} FROM {q(kd)})"
             ).fetchone()[0]
             inc = hit / d
-            if inc >= (0.6 if named else 0.9):
+            if inc >= (0.6 if named == 3 else 0.9):
                 options.append((named, inc, kd, kc))
         if (ds, c) in keys:  # a key that points at another key is only a link if names agree
             options = [o for o in options if o[0] and stats[(o[2], o[3])][0] >= n]
