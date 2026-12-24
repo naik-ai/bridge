@@ -341,7 +341,7 @@ ANYWHERE = frozenset(
     "time total treatment trial type unit value values variable weight width year "
     "jan feb mar apr may jun jul aug sep sept oct nov dec january february march april june july august september october "
     "november december mon tue wed thu fri sat sun q1 q2 q3 q4 "
-    "geometry geometry_type geometry_coordinates coordinates features crs crs_type crs_properties_name bbox long lat "
+    "source_row source_column geometry geometry_type geometry_coordinates coordinates features crs crs_type crs_properties_name bbox long lat "
     "longitude latitude xcoord ycoord x_coord y_coord poly_id polyid point_id area perimeter shape_leng shape_area".split()
 )
 

@@ -1100,6 +1100,17 @@ class Builder:
             opts,
         )
 
+    def _which_list(self, ds: str, parts: list[Part]) -> None:
+        """Prices of two indexes in two files have the same columns, and only the files' names say which is which."""
+        if ds in self.kinds_of or ds in self.folders or any("source_list" in p.keys for p in parts):
+            return
+        named = {p.id: p.grid["sheet"] if p.grid["kind"] in NESTED else _called(p) for p in parts}
+        if len({n for n in named.values() if n}) < 2:
+            return
+        for p in parts:
+            stem = Path(p.source["path"].split("!")[-1]).stem
+            p.says["source_list"] = (p.grid["sheet"] if p.grid["kind"] in NESTED else "") or stem
+
     # ---- 4. load -----------------------------------------------------------
     def load(self) -> None:
         self.columns: dict[str, dict[str, str]] = {}
@@ -1129,6 +1140,7 @@ class Builder:
                         "Check whether these are really the same column.",
                         evidence=sorted(got),
                     )
+            self._which_list(ds, parts)
             said = {k: "VARCHAR" for p in parts for k in p.says}
             types |= {k: t for k, t in said.items() if k not in types}
             if ds in self.folders:

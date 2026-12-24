@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 
 NULLS = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan')"
-NULLS_TYPED = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan', 'na', 'none', 'nil', 'tbc')"
+NULLS_TYPED = "('', '-', '--', 'n/a', '#n/a', 'null', 'nan', 'na', 'none', 'nil', 'tbc', '.', '..')"  # SAS and Stata write a missing number as a dot
 ISO = [
     "%Y-%m-%d",
     "%Y-%m-%d %H:%M:%S",
@@ -224,7 +224,10 @@ def _decide(p: dict, header: str) -> Kind:
         return Kind("text")
     if p["exp"] and not p["part"] and p["dot"] == n and ID_NAME.search(header):
         return Kind("integer", "sci", clean=True)  # Excel shows long codes as 3.00000021632331E14
-    if p["dot"] >= THRESHOLD * n and p["dot"] >= p["comma"]:
+    if p["comma"] > p["dot"] and ID_NAME.search(header):
+        return Kind("text")  # the calling codes of a country are 76,77 and not 76.77
+    # A stray 76,77 in a column of whole numbers is a list or a slip, and says nothing of how the others are written.
+    if p["dot"] >= THRESHOLD * n and (p["dot"] >= p["comma"] or p["dot"] >= 0.95 * n):
         if not p["frac"] and not p["money"]:
             return Kind("integer", "dot", clean=p["dot"] == n)
         return Kind(

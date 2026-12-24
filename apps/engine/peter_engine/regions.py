@@ -118,12 +118,16 @@ def find(
 
 
 def _one_column(rows: list[list], src: list[int], last_src: int) -> Region | None:
-    """A file that is one list of numbers or dates, with or without a heading."""
+    """A file that is one list of numbers, dates or names, with or without a heading."""
     at = [i for i, r in enumerate(rows) if r and r[0]]
-    if len(at) < 5 or sum(is_value(rows[i][0]) for i in at[1:]) < 0.9 * (len(at) - 1):
+    cells = [rows[i][0] for i in at]
+    if len(at) < 5:
         return None
-    head = rows[at[0]][0]
-    if is_value(head):
+    if sum(map(is_value, cells[1:])) < 0.9 * (len(at) - 1):
+        if any(len(c) > 60 for c in cells) or len({*cells}) > 0.5 * len(cells):
+            return None  # lines of text differ from each other, and the names in a list of records come back
+    head = cells[0]
+    if is_value(head) or head in cells[1:]:
         return Region(0, None, src[at[0]], last_src, [0], ["column 1"], issues=["no_header"])
     return Region(0, src[at[0]], src[at[1]], last_src, [0], unique_names([head]))
 

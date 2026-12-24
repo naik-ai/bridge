@@ -1402,3 +1402,21 @@ def test_headings_that_leave_out_the_row_names(tmp_path):
     con = query.connect(ws)
     assert con.execute("SELECT column_1, votes, share::DOUBLE FROM vote ORDER BY _row").fetchall() == areas
     assert con.execute("SELECT column_1, seats, swing::DOUBLE FROM poll ORDER BY _row").fetchall() == areas
+
+
+def test_files_that_only_their_names_tell_apart(tmp_path):
+    for i, name in enumerate(("nasdaq", "ftse")):
+        rows = "".join(f"2024-01-{d:02},{100 * (i + 1) + d}.5,{d * 10}\n" for d in range(1, 29))
+        (tmp_path / f"{name}.csv").write_text("date,closing price,traded volume\n" + rows)
+    calls = "".join(f"C{i},{i}\n" for i in range(1, 40)) + 'Kazakhstan,"76,77"\n'
+    (tmp_path / "countries.csv").write_text("country,calling code\n" + calls)
+    ws = Workspace(tmp_path / "ws")
+    for f in ("nasdaq.csv", "ftse.csv", "countries.csv"):
+        ws.add_path(tmp_path / f)
+    build.update(ws)
+    con = query.connect(ws)
+    (prices,) = {t["name"] for t in query.tables(con)} - {"countries"}
+    got = con.execute(f"SELECT source_list, count(*), min(closing_price)::DOUBLE FROM {prices} GROUP BY 1 ORDER BY 1")
+    assert got.fetchall() == [("ftse", 28, 201.5), ("nasdaq", 28, 101.5)]
+    q = "SELECT calling_code FROM countries WHERE country = 'Kazakhstan'"
+    assert con.execute(q).fetchone() == ("76,77",)

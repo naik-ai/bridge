@@ -16,12 +16,12 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from peter_engine import build, query
+from peter_engine import build, query, readers
 from peter_engine.build import q
 from peter_engine.readers import detect_encoding
 from peter_engine.store import Workspace
 
-EMPTY = {"", "na", "n/a", "null", "none", "nan", "nil", "-", "#n/a"}
+EMPTY = {"", "na", "n/a", "null", "none", "nan", "nil", ".", "..", "-", "#n/a"}
 
 
 def rows_of(f: Path) -> list[list[str]]:
@@ -85,6 +85,23 @@ def main() -> None:
             f = ws.blob(r["sha"])
             rows = rows_of(f)
             tally["files"] += 1
+            if max(map(len, rows)) > readers.WIDEST:  # kept as one record per cell
+                (ds,) = con.execute("SELECT DISTINCT dataset FROM _meta.parts WHERE file=?", [r["path"]]).fetchone()
+                got = con.execute(f"SELECT source_row, source_column, value FROM {q(ds)} WHERE _file=?", [r["path"]])
+                got = {(int(n), str(c)): v for n, c, v in got.fetchall()}
+                named = any(not c.isdigit() for _, c in got)
+                want = {
+                    (n, rows[0][i] if named else str(i + 1)): c
+                    for n, row in enumerate(rows, 1)
+                    for i, c in enumerate(row)
+                    if c.strip() and not (named and n == 1)
+                }
+                right = sum(k in got and same(c, got[k]) for k, c in want.items())
+                tally["cells of very wide tables"] += len(want)
+                tally["right in very wide tables"] += right
+                if right < len(want) or len(got) > len(want):
+                    wrong.append((r["path"], 0, "wide", f"{len(want)} cells", f"{right} right of {len(got)}"))
+                continue
             aside = dict(
                 con.execute("SELECT source_row, reason FROM _meta.rejected_rows WHERE file=?", [r["path"]]).fetchall()
             )
