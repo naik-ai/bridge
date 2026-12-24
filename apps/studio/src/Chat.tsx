@@ -7,14 +7,17 @@ type Msg = { role: 'user' | 'assistant'; content: string; steps?: string[]; erro
 const DOING: Record<string, string> = {
   overview: 'Looked over the workspace', layouts: 'Checked file layouts', run_sql: 'Queried the data',
   open_questions: 'Read open questions', trace_row: 'Traced a source row', propose_decision: 'Proposed a change',
+  match_columns: 'Matched your columns', saved_pages: 'Listed saved pages', add_web_page: 'Fetched a web page',
+  read_page: 'Read a web page', try_recipe: 'Tested an extraction',
 };
-const IDEAS = ['What is in these files?', 'Which open questions matter most, and what do you suggest?', 'Which suppliers were paid the most?'];
+const IDEAS = ['Read a web page and turn it into a table', 'What is in these files?', 'Which open questions matter most, and what do you suggest?', 'Which suppliers were paid the most?'];
 
-export function Chat({ agent, onClose }: { agent?: State['agent']; onClose: () => void }) {
+export function Chat({ agent, ask, onClose }: { agent?: State['agent']; ask?: { text: string }; onClose: () => void }) {
   const qc = useQueryClient();
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  useEffect(() => { if (ask) setText(ask.text); }, [ask]);
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [msgs]);
 

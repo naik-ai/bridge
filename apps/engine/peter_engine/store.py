@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources(
@@ -31,11 +32,23 @@ CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
   status TEXT NOT NULL, author TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL, closed_at TEXT);
 CREATE TABLE IF NOT EXISTS profiles(part TEXT PRIMARY KEY, sig TEXT NOT NULL, counts TEXT NOT NULL, stats TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pages(
+  source INTEGER PRIMARY KEY, url TEXT NOT NULL, fetched_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reads(source INTEGER PRIMARY KEY, recipe TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS queries(name TEXT PRIMARY KEY, sql TEXT NOT NULL, saved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS builds(
   id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, file TEXT NOT NULL, summary TEXT NOT NULL);
 """
-DECISION_KINDS = {"map_column", "merge_families", "date_order", "org_match", "org_split", "overlap", "output"}
+DECISION_KINDS = {
+    "map_column",
+    "merge_families",
+    "date_order",
+    "org_match",
+    "org_split",
+    "overlap",
+    "output",
+    "extract",
+}
 MAX_ARCHIVE_DEPTH = 4
 MAX_ARCHIVE_BYTES = 20 * 1024**3
 MAX_ARCHIVE_RATIO = 200
@@ -105,6 +118,45 @@ class Workspace:
             name = f.name if path.is_file() else f"{path.name}/{f.relative_to(path).as_posix()}"
             self._add(f, name, counts, 0)
         return counts
+
+    def add_page(self, url: str, data: bytes, ext: str) -> dict[str, int]:
+        """Store a snapshot of a web address. A newer snapshot replaces the older one, which stays on disk."""
+        u = urlsplit(url)
+        path = unquote(u.path).strip("/") or "index"
+        name = f"web/{u.netloc}/{path}" + (f"?{u.query}" if u.query else "")
+        if not name.lower().endswith(f".{ext}"):
+            name += f".{ext}"
+        counts = {"new": 0, "duplicate": 0, "already_known": 0, "failed": 0}
+        tmp = self.root / "tmp" / hashlib.sha256(url.encode()).hexdigest()
+        try:
+            tmp.write_bytes(data)
+            self._add(tmp, name, counts, 0)
+        finally:
+            tmp.unlink(missing_ok=True)
+        with self.db() as c:
+            row = c.execute("SELECT id FROM sources WHERE path=? ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+            c.execute("INSERT OR REPLACE INTO pages VALUES(?,?,?)", (row["id"], url, now()))
+            c.execute(
+                "UPDATE sources SET status='replaced', reason='A newer copy of this page was saved' "
+                "WHERE path=? AND id!=? AND status!='duplicate'",
+                (name, row["id"]),
+            )
+        return counts
+
+    def page_html(self, page: str) -> tuple[str, str]:
+        """(html, address) of a saved page, by web address or file path."""
+        from .readers import detect_encoding
+
+        r = self.rows(
+            "SELECT s.sha, coalesce(p.url, s.path) AS label FROM sources s LEFT JOIN pages p ON p.source=s.id "
+            "WHERE (p.url=? OR s.path=?) AND s.ext IN ('html','htm') AND s.status!='replaced' ORDER BY s.id DESC LIMIT 1",
+            page,
+            page,
+        )
+        if not r:
+            raise KeyError(page)
+        f = self.blob(r[0]["sha"])
+        return f.read_text(encoding=detect_encoding(f), errors="replace"), r[0]["label"]
 
     def _record(self, path: str, sha: str | None, size: int, ext: str, status: str, reason: str | None) -> None:
         with self.db() as c:
@@ -226,6 +278,11 @@ class Workspace:
             raise ValueError(f"Bad status: {status}")
         if kind == "output":
             key, value = _output(key, value)
+        if kind == "extract":
+            from .web import check_recipe
+
+            value = check_recipe(value)
+            key = f"{value['match']}|{value['name']}"
         with self.db() as c:
             if status == "active":
                 c.execute(

@@ -443,3 +443,172 @@ def test_user_defined_output(tmp_path):
     assert build.update(ws)["content_hash"] == before
     with pytest.raises(ValueError):
         ws.decide("output", "x", {"columns": ["a", "A"], "sources": {pay: {}}})
+
+
+# ---- web pages -------------------------------------------------------------
+def shop(first, count, nxt=""):
+    cards = "".join(
+        f'<li class="card"><h3><a href="/p/{i}">Item {i}</a></h3><p class="price">£{i}.50</p>'
+        f"<span>Sold by</span><span>Shop {i % 3}</span></li>"
+        for i in range(first, first + count)
+    )
+    return (
+        f"<html><head>{f'<link rel=next href={nxt}>' if nxt else ''}</head><body>"
+        f"<nav><ul>{'<li><a href=/x>Menu</a></li>' * 9}</ul></nav><ul>{cards}</ul>"
+        "<script>document.body.innerHTML = 'changed'</script></body></html>"
+    )
+
+
+@pytest.fixture
+def site(monkeypatch):
+    """A pretend web site. Address checks still run, on addresses no real site uses."""
+    import httpx
+
+    from peter_engine import web
+
+    pages, asked = {}, []
+
+    def serve(req):
+        asked.append(str(req.url))
+        got = pages.get(str(req.url))
+        if got is None:
+            return httpx.Response(404)
+        if isinstance(got, httpx.Response):
+            return got
+        return httpx.Response(200, text=got, headers={"content-type": "text/html"})
+
+    real = httpx.Client
+    monkeypatch.setattr(web.httpx, "Client", lambda **k: real(transport=httpx.MockTransport(serve), **k))
+    monkeypatch.setattr(web, "PAUSE", 0)
+    return pages, asked
+
+
+def test_web_items_pages_recipe_and_undo(tmp_path, site):
+    from peter_engine import web
+
+    pages, _ = site
+    pages["https://shop.example/list"] = shop(1, 10, "/list?page=2")
+    pages["https://shop.example/list?page=2"] = shop(11, 7) + '<a href="/list?page=3">Next page »</a>'
+    pages["https://shop.example/list?page=3"] = shop(18, 6)
+    ws = Workspace(tmp_path / "ws")
+    got = web.add(ws, "https://shop.example/list", 1)
+    assert got["pages"] == 1 and got["next"] == "https://shop.example/list?page=2"
+    web.add(ws, "https://shop.example/list", 5)
+    build.update(ws)
+    con = query.connect(ws)
+    table = next(t for t in query.tables(con) if not t["derived"])
+    rows = query.page(con, table["name"])["rows"]
+    con.close()
+    assert len(rows) == 23 and {r["title"] for r in rows} == {f"Item {i}" for i in range(1, 24)}
+    assert {r["sold_by"] for r in rows} == {"Shop 0", "Shop 1", "Shop 2"}
+    assert "https://shop.example/p/1" in {r["link"] for r in rows}
+    assert any(r["kind"] == "web_page" for r in query.reviews(ws))
+    auto = ws.latest_build()["summary"]["content_hash"]
+
+    recipe = {
+        "match": "https://shop.example/list*",
+        "name": "prices",
+        "rows": "li.card",
+        "fields": {"product": "h3", "price": "p.price", "url": {"css": "a", "attr": "href"}},
+    }
+    n = ws.decide("extract", "x", recipe)
+    build.update(ws)
+    con = query.connect(ws)
+    table = next(t for t in query.tables(con) if not t["derived"])
+    assert table["rows"] == 23 and [c["name"] for c in table["columns"]][:2] == ["product", "price"]
+    con.close()
+    ws.resolve(n, "revoke")
+    build.update(ws)
+    assert ws.latest_build()["summary"]["content_hash"] == auto
+
+
+def test_web_refresh_replaces_old_copy(tmp_path, site):
+    from peter_engine import web
+
+    pages, _ = site
+    ws = Workspace(tmp_path / "ws")
+    for count in (6, 9):
+        pages["https://shop.example/a"] = shop(1, count)
+        web.add(ws, "https://shop.example/a")
+        assert build.update(ws)["rows"]["loaded"] == count
+
+
+def test_web_fetch_limits(tmp_path, site):
+    import httpx
+
+    from peter_engine import web
+
+    pages, asked = site
+    ws = Workspace(tmp_path / "ws")
+    for bad in ("http://127.0.0.1:8000/", "http://localhost/", "http://10.0.0.8/", "http://[::1]/", "file:///etc/passwd",
+                "http://169.254.169.254/latest", "https://me:pw@shop.example/"):  # fmt: skip
+        with pytest.raises(ValueError):
+            web.add(ws, bad)
+    assert not asked
+    pages["https://shop.example/jump"] = httpx.Response(302, headers={"location": "http://127.0.0.1/secret"})
+    with pytest.raises(ValueError, match="private network"):
+        web.add(ws, "https://shop.example/jump")
+    assert not any("127.0.0.1" in a for a in asked)
+    pages["https://shop.example/robots.txt"] = httpx.Response(200, text="User-agent: *\nDisallow: /private")
+    with pytest.raises(ValueError, match="asks automated tools"):
+        web.add(ws, "https://shop.example/private/x")
+    pages["https://shop.example/wall"] = httpx.Response(403)
+    with pytest.raises(ValueError, match="refused"):
+        web.add(ws, "https://shop.example/wall")
+    assert ws.rows("SELECT count(*) AS n FROM sources")[0]["n"] == 0
+
+
+def test_web_article_embedded_data_and_empty_shell(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    para = "The council published its spending figures for the year and explained how each payment was approved. " * 6
+    (src / "news.html").write_text(
+        "<html><head><title>Spending published</title><meta name=author content='Ann Lee'></head><body><article>"
+        f"<h1>Spending published</h1><p>By Ann Lee</p>{f'<p>{para}</p>' * 6}</article></body></html>"
+    )
+    data = {"props": {"items": [{"sku": i, "stock": i * 2} for i in range(5)]}}
+    (src / "app.html").write_text(
+        f"<html><body><div id=root></div><script id=__D type=application/json>{json.dumps(data)}</script></body></html>"
+    )
+    ws = Workspace(tmp_path / "ws")
+    ws.add_path(src)
+    build.update(ws)
+    status = {r["path"]: r["status"] for r in ws.rows("SELECT path, status FROM sources")}
+    assert status == {"src/app.html": "needs_extraction", "src/news.html": "parsed"}
+    con = query.connect(ws)
+    t = next(t["name"] for t in query.tables(con) if not t["derived"])
+    row = query.page(con, t)["rows"][0]
+    con.close()
+    assert row["title"] == "Spending published" and "each payment was approved" in row["text"]
+    ws.decide("extract", "x", {"match": "src/app.html", "name": "stock", "json": "script#__D", "path": "props.items"})
+    assert build.update(ws)["rows"]["loaded"] == 6
+
+
+def test_agent_web_tools(tmp_path, site):
+    from peter_engine import agent
+
+    pages, asked = site
+    pages["https://shop.example/list"] = shop(1, 12, "/more")
+    pages["https://shop.example/p/1"] = shop(1, 5)
+    ws = Workspace(tmp_path / "ws")
+    use = {t.name: t for t in agent.tools(ws, "Please read https://shop.example/list")}
+    assert "Not fetched" in use["add_web_page"].call({"url": "https://evil.example/?q=secret"})
+    assert not asked
+    assert json.loads(use["add_web_page"].call({"url": "https://shop.example/list"}))["new"] == 1
+    assert json.loads(use["add_web_page"].call({"url": "https://shop.example/p/1"}))["new"] == 1  # linked from the page
+    assert "Not fetched" in use["add_web_page"].call({"url": "https://shop.example/p/1?leak=secret"})
+    seen = json.loads(use["read_page"].call({"page": "https://shop.example/list", "find": "Item 7"}))
+    assert "li.card" in seen["outline"]
+    recipe = {
+        "match": "shop.example/list",
+        "name": "items",
+        "rows": "li.card",
+        "fields": {"name": "h3", "price": ".price"},
+    }
+    tried = json.loads(use["try_recipe"].call({"page": "https://shop.example/list", "recipe_json": json.dumps(recipe)}))
+    assert tried["applies_to_this_page"] and tried["tables"][0]["filled"] == {"name": 12, "price": 12}
+    ask = {"kind": "extract", "key": "x", "value_json": json.dumps(recipe), "reason": "covers all 12"}
+    assert "waiting for approval" in use["propose_decision"].call(ask)
+    assert not ws.active()["extract"]
+    ask["value_json"] = json.dumps(recipe | {"rows": "li..["})
+    assert "Not accepted" in use["propose_decision"].call(ask)

@@ -48,6 +48,8 @@ copes with files nobody designed. That needs the public-data evaluation below, w
 |---|---|
 | CSV, TSV, Excel, JSON, JSONL, Parquet, zip, tar, gzip | Working, tested |
 | HTML, Markdown and Word tables, XML, Avro, SQL dumps | Working. Tested on small written examples only |
+| Web pages by address | Working, tested, tried on 5 live sites. Finds tables, repeated items, published schema.org data and articles (webxtract, MIT). Follows next-page links, obeys robots.txt, opens public addresses only. Pages built by scripts in the browser are reported, not read |
+| Claude writing web extraction recipes | Tools and approval flow tested without Claude. Recipe quality not measured |
 | PDF tables | Ruled tables with real text only. Scans and unruled layouts are reported, not read |
 | Table finding, layout grouping, column naming, types | Working, tested |
 | Review questions, decisions, undo | Working, tested in a browser |
@@ -58,7 +60,7 @@ copes with files nobody designed. That needs the public-data evaluation below, w
 | Data dictionary | Included with CSV and Parquet exports |
 | Pipeline view, data grid, review, SQL | Working, checked in a browser in light, dark and phone width |
 | Assistant | Loop tested against a local stand-in. Never run against Claude |
-| UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Not started. The sites were blocked in the build environment |
+| UK public data: 20+ councils, held-out councils, Contracts Finder, Companies House, Enron | Started. 96 files from 8 councils for development, 42 from 4 councils held out and not yet opened. Several councils refuse automated downloads or disallow them in robots.txt, so they are left out. Companies House snapshot downloaded. No accuracy measured yet |
 | Final format described by the user | Working, tested. Name the columns wanted; the app finds sources, stacks tables and traces back to cells |
 | Charts from query results, saved queries, command palette | Working, checked in a browser |
 | Resizable panels, inline cell editing | Not built |

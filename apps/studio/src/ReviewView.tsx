@@ -4,9 +4,17 @@ import { type Decision, type Option, type Review, get, num, plural, post } from 
 
 const GROUPS: [string, string[]][] = [
   ['Needs a decision', ['date_order', 'overlap', 'group', 'equivalent', 'org_match']],
-  ['Files and layout', ['file', 'sheet_error', 'uncached_formulas', 'encoding', 'pdf_pages', 'no_header', 'mapping_conflict', 'type_conflict', 'beside_table']],
+  ['Files and layout', ['file', 'sheet_error', 'uncached_formulas', 'encoding', 'pdf_pages', 'no_header', 'mapping_conflict', 'type_conflict', 'beside_table', 'web_page', 'output']],
   ['Data quality', []],
 ];
+
+const describe = (d: Decision) => {
+  if (d.kind === 'extract') {
+    const v = JSON.parse(d.value) as { match: string; name: string; fields?: Record<string, unknown>; path?: string };
+    return `Read ${v.match} as “${v.name}” with ${v.fields ? Object.keys(v.fields).join(', ') : `the data at ${v.path}`}`;
+  }
+  return `${d.kind.replace(/_/g, ' ')}: ${d.key.split('|').pop()} → ${d.value}`;
+};
 
 export function ReviewView({ reviews }: { reviews: Review[] }) {
   const qc = useQueryClient();
@@ -27,7 +35,7 @@ export function ReviewView({ reviews }: { reviews: Review[] }) {
     <div className="review">
       {error && <p className="notice bad" role="alert">{error}</p>}
       {proposals.length > 0 && <section><h2>Proposed by the assistant</h2>{proposals.map((d) => (
-        <article key={d.id}><h3>{d.kind.replace(/_/g, ' ')}: {d.key.split('|').pop()} → {d.value}</h3><p>{d.note}</p>
+        <article key={d.id}><h3>{describe(d)}</h3><p>{d.note}</p>
           <div className="inline"><button className="btn primary" onClick={() => void act(post(`/api/decisions/${d.id}/approve`))}>Approve</button>
             <button className="btn" onClick={() => void act(post(`/api/decisions/${d.id}/reject`))}>Reject</button></div></article>))}</section>}
       {GROUPS.map(([title, kinds]) => {

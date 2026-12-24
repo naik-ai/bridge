@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, build, export, query
+from . import agent, build, export, query, web
 from .store import Workspace, now
 
 LOCAL = {"localhost", "127.0.0.1", "[::1]", "testserver"}
@@ -24,6 +24,11 @@ LOCAL = {"localhost", "127.0.0.1", "[::1]", "testserver"}
 
 class Path_(BaseModel):
     path: str
+
+
+class Page(BaseModel):
+    url: str
+    pages: int = 1
 
 
 class Decision(BaseModel):
@@ -159,6 +164,10 @@ def create(root: str | Path, ui: Path | None = None) -> FastAPI:
             return ok(ws.add_path(p.path))
         except FileNotFoundError:
             raise HTTPException(404, f"No such file or folder: {p.path}") from None
+
+    @app.post("/api/add/web")
+    def add_web(p: Page):
+        return ok(web.add(ws, p.url, max(1, p.pages)))
 
     @app.post("/api/upload")
     def upload(files: list[UploadFile]):

@@ -25,6 +25,7 @@ export function App() {
   const [table, setTable] = useState<string>();
   const [chat, setChat] = useState(() => window.innerWidth > 1100);
   const [notice, setNotice] = useState<string>();
+  const [ask, setAsk] = useState<{ text: string }>();
   const [adding, setAdding] = useState(false);
   const state = useQuery({
     queryKey: ['state'], queryFn: () => get<State>('/api/state'),
@@ -61,7 +62,8 @@ export function App() {
         (r.failed ? `, ${num(r.failed)} could not be read` : ''));
       if (r.new) await build();
       else await qc.invalidateQueries({ queryKey: ['state'] });
-    } catch (e) { setNotice((e as Error).message); }
+      return undefined;
+    } catch (e) { return (e as Error).message; }
   };
 
   return (
@@ -101,17 +103,17 @@ export function App() {
             state.isLoading ? <p className="empty">Loading…</p> : (
               <div className="empty">
                 <h1>Add a folder of files</h1>
-                <p>CSV, Excel, JSON, Parquet, PDF tables and zips of these. Originals are kept, and nothing leaves this machine unless you use the assistant.</p>
+                <p>Files, folders, zips or web pages: CSV, Excel, JSON, XML, HTML, Word and PDF tables, and more. Originals are kept, and nothing leaves this machine unless you use the assistant.</p>
                 <button className="btn primary" onClick={() => setAdding(true)} disabled={s?.job.running}>Add data</button>
               </div>)
           ) : graph.error ? <p className="empty">{graph.error.message}</p> : !graph.data ? <p className="empty">Loading…</p>
-            : view === 'pipeline' ? <Pipeline graph={graph.data} reviews={reviews.data ?? []} onOpen={(t) => { setTable(t); setView('data'); }} />
+            : view === 'pipeline' ? <Pipeline graph={graph.data} reviews={reviews.data ?? []} onAsk={(q) => { setChat(true); setAsk({ text: q }); }} onOpen={(t) => { setTable(t); setView('data'); }} />
             : view === 'data' ? <DataView key={s?.built_at} version={s?.built_at ?? ''} tables={graph.data.tables} table={table} onTable={setTable} />
             : view === 'outputs' ? <OutputsView graph={graph.data} onOpen={(t) => { setTable(t); setView('data'); }} />
             : view === 'review' ? <ReviewView reviews={reviews.data ?? []} />
             : <QueryView tables={graph.data.tables} />}
         </main>
-        {chat && <Chat agent={s?.agent} onClose={() => setChat(false)} />}
+        {chat && <Chat agent={s?.agent} ask={ask} onClose={() => setChat(false)} />}
       </div>
       {palette && <Palette onClose={() => setPalette(false)} items={[
         ...VIEWS.map((v) => ({ label: `Go to ${v.label}`, run: () => setView(v.id) })),
@@ -125,26 +127,42 @@ export function App() {
   );
 }
 
-function AddDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (w: Promise<Record<string, number>>) => void }) {
+const addWeb = (url: string, pages: number) => post<Record<string, number>>('/api/add/web', { url, pages });
+
+function AddDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (w: Promise<Record<string, number>>) => Promise<string | undefined> }) {
   const ref = useRef<HTMLDialogElement>(null);
   const folder = useRef<HTMLInputElement>(null);
   const [path, setPath] = useState('');
+  const [url, setUrl] = useState('');
+  const [state, setState] = useState<{ busy?: boolean; error?: string }>({});
+  const go = async (w: Promise<Record<string, number>>) => { setState({ busy: true }); const error = await onAdd(w); setState({ error }); };
+  const [pages, setPages] = useState(1);
   useEffect(() => {
     ref.current?.showModal();
     folder.current?.setAttribute('webkitdirectory', '');
   }, []);
-  const pick = (l: FileList | null) => l?.length && onAdd(upload([...l]));
+  const pick = (l: FileList | null) => l?.length && void go(upload([...l]));
   return (
     <dialog ref={ref} onClose={onClose} aria-labelledby="add-title">
       <h2 id="add-title">Add data</h2>
-      <form onSubmit={(e) => { e.preventDefault(); if (path.trim()) onAdd(post('/api/add', { path: path.trim() })); }}>
+      {state.error && <p className="bad" role="alert">{state.error}</p>}
+      <form onSubmit={(e) => { e.preventDefault(); if (path.trim()) void go(post('/api/add', { path: path.trim() })); }}>
         <label htmlFor="path">Folder or file on this computer</label>
         <div className="inline">
           <input id="path" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/Users/you/Documents/exports" autoFocus />
-          <button className="btn primary" disabled={!path.trim()}>Add</button>
+          <button className="btn primary" disabled={!path.trim() || state.busy}>Add</button>
         </div>
       </form>
       <p className="muted">Best for large folders, because nothing is uploaded through the browser.</p>
+      <form onSubmit={(e) => { e.preventDefault(); if (url.trim()) void go(addWeb(url.trim(), pages)); }}>
+        <label htmlFor="url">Web page or file address</label>
+        <div className="inline">
+          <input id="url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" />
+          <input aria-label="Pages to follow" title="Pages to follow" type="number" min={1} max={500} value={pages} onChange={(e) => setPages(Math.max(1, Number(e.target.value) || 1))} style={{ width: 72, flex: 'none' }} />
+          <button className="btn primary" disabled={!url.trim() || state.busy}>{state.busy ? 'Working…' : 'Get'}</button>
+        </div>
+      </form>
+      <p className="muted">A copy is saved here, so results never change behind your back. The number is how many “next page” links to follow.</p>
       <div className="inline">
         <label className="btn"><Upload size={16} aria-hidden />Choose files<input type="file" multiple hidden onChange={(e) => pick(e.target.files)} /></label>
         <label className="btn"><FolderPlus size={16} aria-hidden />Choose folder<input ref={folder} type="file" multiple hidden onChange={(e) => pick(e.target.files)} /></label>

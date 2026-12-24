@@ -115,9 +115,15 @@ def _expand(rows: list[list[dict]]) -> tuple[list[list], list[list[int]]]:
     return out, [m for m in merged if m[0] < 50]
 
 
-def read_html(path: Path, ext: str) -> list[Grid]:
+def read_html(path: Path, ext: str, label: str = "", recipes: list[dict] | None = None) -> list[Grid]:
+    """Ordinary tables first. A page without them, or one with a saved recipe, is read by web.py."""
+    from . import web
+
+    html = _text_file(path)
+    if recipes:
+        return web.read(html, label, recipes)
     p = _Tables()
-    p.feed(_text_file(path))
+    p.feed(html)
     p.close()
     while p.stack:  # unclosed tables are common in the wild
         p.handle_endtag("table")
@@ -127,7 +133,9 @@ def read_html(path: Path, ext: str) -> list[Grid]:
         if len(rows) > 1 and max(map(len, rows)) > 1:
             grids.append(_grid(" ".join(t["caption"].split()) or f"table {len(grids) + 1}", "html", rows, merged))
     if not grids:
-        raise Unreadable("Web page has no data tables", "needs_extraction" if p.has_text else "empty")
+        if not p.has_text and "<script" not in html.lower():
+            raise Unreadable("Web page is empty", "empty")
+        return web.read(html, label, [])
     return grids
 
 

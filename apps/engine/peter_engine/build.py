@@ -69,18 +69,39 @@ class Part:
 
 def parse_pending(ws: Workspace, progress: Callable[[str], None] = lambda s: None) -> dict[str, int]:
     """Read new files only. One bad file never stops the batch."""
+    from .web import matches
+
     done: dict[str, int] = defaultdict(int)
+    recipes = list(ws.active()["extract"].values())
+    chosen: dict[int, list[dict]] = {}
+    # A page is read again when the recipes that apply to it have changed.
+    pages = ws.rows(
+        "SELECT s.id, s.sha, s.status, coalesce(p.url, s.path) AS label, r.recipe FROM sources s "
+        "LEFT JOIN pages p ON p.source=s.id LEFT JOIN reads r ON r.source=s.id "
+        "WHERE s.ext IN ('html','htm') AND s.status NOT IN ('duplicate','replaced')"
+    )
+    label = {p["id"]: p["label"] for p in pages}
+    with ws.db() as c:
+        for p in pages:
+            use = chosen[p["id"]] = [r for r in recipes if matches(r, p["label"])]
+            sig = json.dumps(use, sort_keys=True)
+            if p["status"] != "pending" and sig != (p["recipe"] or "[]"):
+                c.execute("UPDATE sources SET status='pending', reason=NULL WHERE id=?", (p["id"],))
+                c.execute("DELETE FROM grids WHERE sha=?", (p["sha"],))
+            c.execute("INSERT OR REPLACE INTO reads VALUES(?,?)", (p["id"], sig))
     todo = ws.rows("SELECT * FROM sources WHERE status='pending' ORDER BY id")
     for i, s in enumerate(todo, 1):
         progress(f"Reading {i}/{len(todo)}: {s['path']}")
         status, reason, found = "parsed", None, []
         try:
-            grids = list(readers.read(ws.blob(s["sha"]), s["ext"]))
+            use = chosen.get(s["id"], [])
+            stem = s["sha"][:16] + (h(json.dumps(use, sort_keys=True))[:6] if use else "")
+            grids = list(readers.read(ws.blob(s["sha"]), s["ext"], label.get(s["id"], s["path"]), use))
             for idx, g in enumerate(grids):
-                gid = f"{s['sha'][:16]}_{idx}"
+                gid = f"{stem}_{idx}"
                 n, w = readers.write_grid(g, ws.root / "grids" / f"{gid}.parquet", ws.blob(s["sha"]))
                 meta = {**g.meta, "header": g.header}
-                parent = None if g.parent is None else f"{s['sha'][:16]}_{g.parent}"
+                parent = None if g.parent is None else f"{stem}_{g.parent}"
                 found.append((gid, s["sha"], idx, g.sheet, g.kind, parent, n, w, json.dumps(meta)))
             if not any(f[6] for f in found):
                 status, reason = "empty", "No cells with content"
@@ -102,6 +123,7 @@ class Builder:
         self.parts: list[Part] = []
         self.reviews: dict[str, dict] = {}
         self.unplaced: list[dict] = []
+        self.auto_pages: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
     def review(
         self,
@@ -207,6 +229,10 @@ class Builder:
                     "Check the affected names.",
                     meta["undecodable_rows"],
                 )
+            if meta.get("auto"):
+                self.auto_pages[
+                    (src["path"].split("/")[1] if "/" in src["path"] else src["path"], meta["auto"]["kind"])
+                ].append(g)
             if meta.get("pages_without_tables"):
                 self.review(
                     "pdf_pages",
@@ -254,6 +280,18 @@ class Builder:
                     st = "'record'"
                 self.parts.append(Part(f"{g['id']}_{r.idx}", g, src, r, st))
             self.unplaced.append({"grid": g, "parts": self.parts[before:]})
+        for (site, kind), gs in self.auto_pages.items():
+            n = sum(g["nrows"] for g in gs)
+            self.review(
+                "web_page",
+                f"{site}|{kind}",
+                f"Check what was read from {site}",
+                f"Found automatically, because there is no ordinary table: {n} {'repeated item' if kind == 'items' else 'article'}"
+                f"{'' if n == 1 else 's'} on {len(gs)} page{'' if len(gs) == 1 else 's'}.",
+                "Look at a few rows. To take different fields, ask the assistant to read the page.",
+                n,
+                {"pages": [g["where"] for g in gs]},
+            )
         self.per_grid = Counter(p.grid["id"] for p in self.parts)
 
     def body(self, p: Part, extra: str = "") -> str:

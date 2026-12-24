@@ -89,10 +89,10 @@ function describe(graph: Graph): { nodes: Step[]; edges: Edge[] } {
   return { nodes, edges };
 }
 
-export function Pipeline({ graph, reviews, onOpen }: { graph: Graph; reviews: Review[]; onOpen: (t: string) => void }) {
+export function Pipeline({ graph, reviews, onAsk, onOpen }: { graph: Graph; reviews: Review[]; onAsk: (q: string) => void; onOpen: (t: string) => void }) {
   const { nodes, edges } = useMemo(() => describe(graph), [graph]);
   const [pick, setPick] = useState<Data>();
-  const lost = graph.files.filter((f) => !['parsed', 'duplicate', 'archive'].includes(f.status));
+  const lost = graph.files.filter((f) => !['parsed', 'duplicate', 'archive', 'replaced'].includes(f.status));
   return (
     <div className="split">
       <div className="canvas">
@@ -115,7 +115,7 @@ export function Pipeline({ graph, reviews, onOpen }: { graph: Graph; reviews: Re
       )}
       {!pick && lost.length > 0 && (
         <aside className="detail narrow"><h2>Not loaded</h2>
-          <ul className="plain">{lost.map((f) => <li key={f.id}><b>{f.path}</b><span>{f.reason}</span></li>)}</ul>
+          <ul className="plain">{lost.map((f) => <li key={f.id}><b>{f.path}</b><span>{f.reason}</span>{f.status === 'needs_extraction' && f.path.includes('.htm') && <button className="btn" onClick={() => onAsk(`Read the page ${f.path} and turn its main records into a table.`)}>Ask the assistant to read it</button>}</li>)}</ul>
           <h2>Set aside</h2>
           <ul className="plain">{graph.rejected.map((r) => <li key={r.reason}><span>{plural(r.rows, 'row')}: {r.reason.replace(/_/g, ' ')}</span></li>)}</ul>
           <p className="muted">{plural(reviews.filter((r) => !r.decided).length, 'item')} in Review.</p>

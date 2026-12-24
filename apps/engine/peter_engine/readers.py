@@ -403,8 +403,12 @@ def write_grid(g: Grid, out: Path, source: Path) -> tuple[int, int]:
     return n, width
 
 
-def read(path: Path, ext: str) -> Iterable[Grid]:
+def read(path: Path, ext: str, label: str = "", recipes: list[dict] | None = None) -> Iterable[Grid]:
     ext = sniff_ext(path, ext)
+    if ext in ("html", "htm"):
+        from . import markup
+
+        return markup.read_html(path, ext, label, recipes)
     if ext in MARKUP:
         from . import markup
 
